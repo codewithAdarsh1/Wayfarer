@@ -1,0 +1,6 @@
+{
+  "name": "Wayfarer",
+  "description": "Smart walking navigation and AI tour companion with quiet-route optimization, live GPS stabilization, community path-quality reporting, and multilingual spoken guidance.",
+  "requestFramePermissions": ["microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

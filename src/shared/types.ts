@@ -1,0 +1,232 @@
+export type LatLngLiteral = {
+  lat: number;
+  lng: number;
+};
+
+export type PhotoAttribution = {
+  displayName: string;
+  uri?: string;
+};
+
+export type RouteProfile =
+  | 'balanced'
+  | 'quiet'
+  | 'lively'
+  | 'scenic'
+  | 'fastest'
+  | 'accessible';
+
+export type PathReportCategory =
+  | 'noisy'
+  | 'crowded'
+  | 'construction'
+  | 'poor_lighting'
+  | 'uneven'
+  | 'quiet'
+  | 'shaded';
+
+export type PathReportSeverity = 1 | 2 | 3;
+
+export type PathQualityReport = {
+  id: string;
+  category: PathReportCategory;
+  severity: PathReportSeverity;
+  latitude: number;
+  longitude: number;
+  radiusMeters: number;
+  note?: string;
+  streetLabel?: string;
+  createdAt: number;
+  updatedAt: number;
+  confirmations: number;
+  clearedVotes: number;
+  verifiedOnSite: boolean;
+  isUserOwned?: boolean;
+};
+
+export type LandmarkStop = {
+  id: string;
+  name: string;
+  latitude: number;
+  longitude: number;
+  rating?: number;
+  userRatingCount?: number;
+  address?: string;
+  primaryType?: string;
+  types?: string[];
+  photoUrl?: string | null;
+  photoAttributions?: PhotoAttribution[];
+  googleMapsUri?: string;
+  summary?: string;
+  reviewHighlights?: string[];
+  walkingMinutesFromPrev?: number;
+  legDistanceMeters?: number;
+  visited?: boolean;
+  isAnchoredStart?: boolean;
+  isAnchoredEnd?: boolean;
+};
+
+export type TourDurationPreference = 'quick' | 'classic' | 'extended';
+export type GuideVoiceName = 'Puck' | 'Kore' | 'Zephyr' | 'Charon';
+
+export type UserPreferences = {
+  likes: string[];
+  dislikes: string[];
+  interests: string[];
+  visited: string[];
+  pace: string;
+  routeProfile?: RouteProfile;
+  duration?: TourDurationPreference;
+  voiceName?: GuideVoiceName;
+  speechRate?: number;
+  preferredLanguage?: string;
+  age?: string;
+  education?: string;
+  profession?: string;
+};
+
+export type GuideIntent = 'recommendations' | 'info' | 'clarify' | 'greeting' | 'reset';
+
+export type GuideRouteAction =
+  | 'none'
+  | 'reroute_quiet'
+  | 'reroute_lively'
+  | 'reroute_scenic'
+  | 'reroute_fastest'
+  | 'reroute_accessible'
+  | 'optimize_order'
+  | 'reverse_order'
+  | 'make_shorter'
+  | 'replace_stop';
+
+export type ResultDisplayMode = 'single' | 'choose_one' | 'tour';
+
+export type GuideMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: number;
+  stopsCount?: number;
+  intent?: GuideIntent;
+  resultMode?: ResultDisplayMode;
+  options?: LandmarkStop[];
+  selectedOptionId?: string;
+  alternativeOptions?: LandmarkStop[];
+  routeActionApplied?: string;
+};
+
+export type GuideAnswerResponse = {
+  sessionId: string;
+  speech: string;
+  locations: LandmarkStop[];
+  alternativeOptions?: LandmarkStop[];
+  resultMode?: ResultDisplayMode;
+  intent: GuideIntent;
+  language: string;
+  tourTheme?: string;
+  estimatedWalkMinutes?: number;
+  followUpSuggestions: string[];
+  preferences: UserPreferences;
+  providerUsed: 'gemini' | 'openai';
+  latencyMs: number;
+  quotaExceeded?: boolean;
+  recommendedProfile?: RouteProfile;
+  routeAction?: GuideRouteAction;
+  replaceTargetName?: string;
+  detectedReportCategory?: PathReportCategory;
+};
+
+export type ServiceCapabilities = {
+  gemini: boolean;
+  maps: boolean;
+  openai: boolean;
+  elevenlabs: boolean;
+  ttsProviders: Array<'gemini' | 'elevenlabs' | 'browser'>;
+  aiProviders: Array<'gemini' | 'openai'>;
+};
+
+export type RouteStepInfo = {
+  instruction: string;
+  distanceMeters: number;
+  durationMillis: number;
+  maneuver?: string;
+  cautionLabel?: string;
+};
+
+export type RouteLegInfo = {
+  distanceMeters: number;
+  durationMillis: number;
+  steps: RouteStepInfo[];
+};
+
+export type RouteQualityBreakdown = {
+  quietnessScore: number; // 0..100 computed from real step road cues & user reports
+  comfortScore: number; // 0..100 weighted by active routeProfile
+  hazardHits: Array<{
+    reportId: string;
+    category: PathReportCategory;
+    severity: PathReportSeverity;
+    confidence: number;
+    minDistanceMeters: number;
+    note?: string;
+  }>;
+  calmBonuses: number;
+  arterialStepsCount: number;
+  stairsOrIndoorCount: number;
+  label: string;
+};
+
+export type RouteAlternativeSummary = {
+  id: string;
+  label: string;
+  description?: string;
+  distanceMeters: number;
+  durationMillis: number;
+  isDetour: boolean;
+  detourDeltaMinutes: number;
+  quality: RouteQualityBreakdown;
+};
+
+export type RouteSummaryInfo = {
+  distanceMeters: number;
+  durationMillis: number;
+  includesOrigin?: boolean;
+  isRoundTrip?: boolean;
+  profile?: RouteProfile;
+  selectedAlternativeId?: string;
+  alternatives?: RouteAlternativeSummary[];
+  legs?: RouteLegInfo[];
+  quality?: RouteQualityBreakdown;
+  routeMidpoint?: LatLngLiteral;
+  computedAt?: number;
+};
+
+export type LocationQualityTier = 'precise' | 'good' | 'moderate' | 'coarse';
+
+export type LocationSource = 'gps' | 'manual';
+
+export type StabilizedLocationFix = {
+  position: LatLngLiteral;
+  accuracyMeters: number;
+  heading: number | null;
+  speedMps: number | null;
+  timestamp: number;
+  tier: LocationQualityTier;
+  source: LocationSource;
+  fixCount: number;
+};
+
+export type SavedTourPlan = {
+  id: string;
+  title: string;
+  areaLabel: string;
+  center: LatLngLiteral;
+  stops: LandmarkStop[];
+  routeSummary: RouteSummaryInfo | null;
+  tourTheme?: string;
+  routeProfile?: RouteProfile;
+  isRoundTrip?: boolean;
+  language: string;
+  favorite: boolean;
+  savedAt: number;
+};
