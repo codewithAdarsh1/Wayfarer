@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { MessageSquare, Mic, Send, Square, VolumeX } from 'lucide-react';
+import type { AiProviderId } from '../shared/types';
 import { ApiRequestError, transcribeVoiceRecording } from '../utils/clientApi';
 import { normalizeAudioMimeType, validatePromptInput } from '../shared/tourLogic';
 
@@ -47,10 +48,11 @@ function blobToBase64(blob: Blob): Promise<string> {
 
 export function useVoiceRecorder(params: {
   isBusy: boolean;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderId;
+  groqApiKey?: string;
   onSubmitPrompt: (text: string) => void;
 }) {
-  const { isBusy, preferredProvider, onSubmitPrompt } = params;
+  const { isBusy, preferredProvider, groqApiKey, onSubmitPrompt } = params;
   const [recordingError, setRecordingError] = useState<string | null>(null);
   const [isQuotaError, setIsQuotaError] = useState(false);
   const [useBrowserMic, setUseBrowserMic] = useState(false);
@@ -214,6 +216,7 @@ export function useVoiceRecorder(params: {
             audioBase64,
             mimeType: cleanMime,
             provider: preferredProvider,
+            groqApiKey: groqApiKey || undefined,
           });
           const check = validatePromptInput(text);
           if (!check.valid) {
@@ -249,6 +252,7 @@ export function useVoiceRecorder(params: {
       }
     }
   }, [
+    groqApiKey,
     isBrowserMicSupported,
     isBusy,
     isRecording,

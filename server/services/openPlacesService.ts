@@ -1,6 +1,7 @@
 import { TtlCache } from '../cache.ts';
 import type {
   LatLngLiteral,
+  NearbyPlaceCategory,
   RouteLegInfo,
   RouteStepInfo,
 } from '../../src/shared/types.ts';
@@ -17,6 +18,10 @@ export type OpenPlaceCandidate = {
   address?: string;
   primaryType?: string;
   types?: string[];
+  editorialSummary?: string;
+  openingHours?: string;
+  website?: string;
+  phoneNumber?: string;
   source: 'osm' | 'wikipedia';
 };
 
@@ -81,24 +86,84 @@ export function computeBoundingBox(
 }
 
 /**
- * Strips conversational filler ("nearest", "find me a", "near me") so OpenStreetMap
+ * Normalizes common user spelling typos for everyday POI categories and strips
+ * conversational filler ("nearest", "find me a", "near me") so OpenStreetMap
  * keyword/category searches return real nearby POIs cleanly.
  */
 export function cleanOsmSearchQuery(raw: string): string {
   return raw
     .trim()
+    .replace(/\b(?:pharmachy|pharmcy|farmacy|pharamcy|pharmasy|phrmacy|aushadhi|medical\s+store)\b/gi, 'pharmacy')
+    .replace(/\b(?:hostpital|hospitl|hosptial)\b/gi, 'hospital')
+    .replace(/\b(?:restuarant|resturant|restrant|restaurent)\b/gi, 'restaurant')
+    .replace(/\b(?:coffe|caffee|cofee)\b/gi, 'cafe')
+    .replace(/\b(?:tempel)\b/gi, 'temple')
+    .replace(/\b(?:supemarket|supermrket)\b/gi, 'supermarket')
+    .replace(/\b(?:grocry)\b/gi, 'grocery')
     .replace(
-      /^(?:please\s+)?(?:can you\s+)?(?:show|find|get|take|give|locate|search|look)\s+(?:me\s+)?(?:to\s+)?(?:the\s+|a\s+|an\s+|some\s+)?/i,
+      /^(?:please\s+)?(?:can you\s+)?(?:show|find|get|take|give|locate|search|look|take me)\s+(?:me\s+)?(?:to\s+)?(?:the\s+|a\s+|an\s+|some\s+)?/i,
       ''
     )
     .replace(
-      /\b(?:nearnest|nearest|nerest|closest|nearby|near me|around me|around here|close to me|from here|right now|famous places to visit|places to visit)\b/gi,
+      /\b(?:nearnest|nearest|nerest|neares|closest|closets|nearby|near me|around me|around here|close to me|from here|right now|famous places to visit|places to visit)\b/gi,
       ' '
     )
     .replace(/\b(?:good|best|top|nice|quiet|silent|lively|crowded|popular|different|another|open)\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[,\s.?!-]+|[,\s.?!-]+$/g, '')
     .trim();
+}
+
+function buildOverpassCategoryClauses(cleanedQuery: string): string[] {
+  const q = cleanedQuery.toLowerCase();
+  const clauses: string[] = [];
+  if (/\b(pharmacy|chemist|drugstore|medicine|medical)\b/.test(q)) {
+    clauses.push(
+      `nwr["amenity"="pharmacy"]`,
+      `nwr["healthcare"="pharmacy"]`,
+      `nwr["shop"="chemist"]`
+    );
+  }
+  if (/\b(hospital|clinic|doctor|emergency)\b/.test(q)) {
+    clauses.push(`nwr["amenity"~"hospital|clinic|doctors"]`);
+  }
+  if (/\b(atm|bank)\b/.test(q)) {
+    clauses.push(`nwr["amenity"~"atm|bank"]`);
+  }
+  if (/\b(cafe|coffee)\b/.test(q)) {
+    clauses.push(`nwr["amenity"~"cafe|coffee_shop"]`);
+  }
+  if (/\b(restaurant|food|eat|dinner|lunch|breakfast)\b/.test(q)) {
+    clauses.push(`nwr["amenity"~"restaurant|fast_food|food_court"]`);
+  }
+  if (/\bbakery\b/.test(q)) {
+    clauses.push(`nwr["shop"="bakery"]`, `nwr["amenity"="bakery"]`);
+  }
+  if (/\b(park|garden)\b/.test(q)) {
+    clauses.push(`nwr["leisure"~"park|garden"]`);
+  }
+  if (/\b(temple|church|mosque|shrine|worship)\b/.test(q)) {
+    clauses.push(`nwr["amenity"="place_of_worship"]`, `nwr["historic"="temple"]`);
+  }
+  if (/\b(supermarket|grocery|convenience|vegetable|vegetables|sabji|tarkari|market|bazar|bazaar|mandi|haat|mart|produce)\b/.test(q)) {
+    clauses.push(
+      `nwr["shop"~"supermarket|greengrocer|convenience|general|department_store"]`,
+      `nwr["amenity"="marketplace"]`
+    );
+  }
+  if (/\b(hotel|lodging|hostel)\b/.test(q)) {
+    clauses.push(`nwr["tourism"~"hotel|guest_house|hostel"]`);
+  }
+  if (/\b(toilet|restroom|washroom|bathroom)\b/.test(q)) {
+    clauses.push(`nwr["amenity"="toilets"]`);
+  }
+  if (/\b(bus\s*stop|bus\s*station|station)\b/.test(q)) {
+    clauses.push(`nwr["amenity"="bus_station"]`, `nwr["highway"="bus_stop"]`);
+  }
+  if (/\b(petrol|gas|fuel)\b/.test(q)) {
+    clauses.push(`nwr["amenity"="fuel"]`);
+  }
+  return clauses;
 }
 
 type NominatimItem = {
@@ -450,61 +515,70 @@ function dedupeAndSortPlaces(
   return out;
 }
 
+const isCoordinateLabel = (val: string) =>
+  /^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(val.trim());
+
 /**
  * Free reverse geocoding using OpenStreetMap Nominatim (with Photon fallback).
+ * Never caches raw coordinate fallback strings so transient timeouts self-heal.
  */
 export async function openReverseGeocode(lat: number, lng: number): Promise<string> {
-  const cacheKey = `orev:${geoCacheKey(lat, lng, 2)}`;
-  return reverseCache.coalesce(cacheKey, async () => {
-    const url = new URL('https://nominatim.openstreetmap.org/reverse');
-    url.searchParams.set('format', 'jsonv2');
-    url.searchParams.set('lat', lat.toFixed(5));
-    url.searchParams.set('lon', lng.toFixed(5));
-    url.searchParams.set('zoom', '15');
-    url.searchParams.set('addressdetails', '1');
-    url.searchParams.set('accept-language', 'en');
+  const cacheKey = `orev:${geoCacheKey(lat, lng, 3)}`;
+  return reverseCache.coalesce(
+    cacheKey,
+    async () => {
+      const url = new URL('https://nominatim.openstreetmap.org/reverse');
+      url.searchParams.set('format', 'jsonv2');
+      url.searchParams.set('lat', lat.toFixed(5));
+      url.searchParams.set('lon', lng.toFixed(5));
+      url.searchParams.set('zoom', '15');
+      url.searchParams.set('addressdetails', '1');
+      url.searchParams.set('accept-language', 'en');
 
-    const nom = await scheduleNominatim(async () => {
-      try {
-        const res = await fetch(url.toString(), {
-          headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'application/json' },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (!res.ok) return null;
-        return (await res.json()) as NominatimItem;
-      } catch {
-        return null;
-      }
-    });
-
-    if (nom && (nom.address || nom.display_name)) {
-      return formatNominatimAreaLabel(nom, lat, lng);
-    }
-
-    // Photon reverse fallback
-    try {
-      const pUrl = `https://photon.komoot.io/reverse?lat=${lat.toFixed(5)}&lon=${lng.toFixed(5)}&lang=en`;
-      const pRes = await fetch(pUrl, {
-        headers: { 'User-Agent': OSM_USER_AGENT },
-        signal: AbortSignal.timeout(4000),
-      });
-      if (pRes.ok) {
-        const pData = (await pRes.json()) as { features?: PhotonFeature[] };
-        const first = pData.features?.[0]?.properties;
-        if (first) {
-          const area = first.district || first.locality;
-          const city = first.city || first.county;
-          if (area && city && area !== city) return `${area}, ${city}`;
-          if (city && first.state) return `${city}, ${first.state}`;
-          if (first.name) return first.name;
+      const nom = await scheduleNominatim(async () => {
+        try {
+          const res = await fetch(url.toString(), {
+            headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'application/json' },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!res.ok) return null;
+          return (await res.json()) as NominatimItem;
+        } catch {
+          return null;
         }
-      }
-    } catch {
-      // Fall through to coordinates
-    }
+      });
 
-    return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
-  });
+      if (nom && (nom.address || nom.display_name)) {
+        return formatNominatimAreaLabel(nom, lat, lng);
+      }
+
+      // Photon reverse fallback
+      try {
+        const pUrl = `https://photon.komoot.io/reverse?lat=${lat.toFixed(5)}&lon=${lng.toFixed(5)}&lang=en`;
+        const pRes = await fetch(pUrl, {
+          headers: { 'User-Agent': OSM_USER_AGENT },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (pRes.ok) {
+          const pData = (await pRes.json()) as { features?: PhotonFeature[] };
+          const first = pData.features?.[0]?.properties;
+          if (first) {
+            const area = first.district || first.locality;
+            const city = first.city || first.county;
+            if (area && city && area !== city) return `${area}, ${city}`;
+            if (city && first.state) return `${city}, ${first.state}`;
+            if (first.name) return first.name;
+          }
+        }
+      } catch {
+        // Fall through to coordinates
+      }
+
+      return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+    },
+    30 * 60 * 1000,
+    (val) => Boolean(val && !isCoordinateLabel(val))
+  );
 }
 
 /**
@@ -516,49 +590,84 @@ export async function openAutocompletePlaces(
   biasLng?: number,
   limit = 6
 ): Promise<OpenPlaceCandidate[]> {
-  const trimmed = query.trim();
+  const rawTrimmed = query.trim();
+  const corrected = cleanOsmSearchQuery(rawTrimmed);
+  const trimmed = corrected && corrected.length >= 2 ? corrected : rawTrimmed;
   if (trimmed.length < 2) return [];
-  const biasKey =
-    typeof biasLat === 'number' && typeof biasLng === 'number'
-      ? geoCacheKey(biasLat, biasLng, 1)
-      : 'global';
+  const hasBias = typeof biasLat === 'number' && typeof biasLng === 'number';
+  const biasKey = hasBias ? geoCacheKey(biasLat!, biasLng!, 2) : 'global';
   const cacheKey = `oauto:${trimmed.toLowerCase()}:${biasKey}:${limit}`;
 
-  return autocompleteCache.coalesce(cacheKey, async () => {
-    const photon = await fetchPhotonSearch({
-      query: trimmed,
-      biasLat,
-      biasLng,
-      limit,
-    });
-    if (photon.length >= 3) {
-      return dedupeAndSortPlaces(photon).slice(0, limit);
-    }
-    const nom = await fetchNominatimSearch({
-      query: trimmed,
-      biasLat,
-      biasLng,
-      radiusMeters: 25_000,
-      bounded: false,
-      limit,
-    });
-    // Preserve relevance order from autocomplete (don't force-sort global city searches by distance)
-    const merged: OpenPlaceCandidate[] = [];
-    const seen = new Set<string>();
-    for (const item of [...photon, ...nom]) {
-      const k = `${item.name.toLowerCase()}::${item.latitude.toFixed(2)},${item.longitude.toFixed(2)}`;
-      if (!seen.has(k)) {
-        seen.add(k);
-        merged.push(item);
+  return autocompleteCache.coalesce(
+    cacheKey,
+    async () => {
+      const [photonLocal, nomLocal] = await Promise.all([
+        fetchPhotonSearch({
+          query: trimmed,
+          biasLat,
+          biasLng,
+          bboxRadiusMeters: hasBias ? 30_000 : undefined,
+          limit,
+        }),
+        hasBias
+          ? fetchNominatimSearch({
+              query: trimmed,
+              biasLat,
+              biasLng,
+              radiusMeters: 25_000,
+              bounded: true,
+              limit: Math.min(4, limit),
+            })
+          : Promise.resolve([] as OpenPlaceCandidate[]),
+      ]);
+      const combinedLocal = dedupeAndSortPlaces(
+        [...photonLocal, ...nomLocal],
+        hasBias ? biasLat : undefined,
+        hasBias ? biasLng : undefined
+      );
+      if (combinedLocal.length >= 2) {
+        return combinedLocal.slice(0, limit);
       }
-    }
-    return merged.slice(0, limit);
-  });
+
+      // Global city/landmark autocomplete fallback if nothing matched locally
+      const [photonGlobal, nomGlobal] = await Promise.all([
+        fetchPhotonSearch({
+          query: trimmed,
+          biasLat,
+          biasLng,
+          limit,
+        }),
+        fetchNominatimSearch({
+          query: trimmed,
+          biasLat,
+          biasLng,
+          radiusMeters: 25_000,
+          bounded: false,
+          limit,
+        }),
+      ]);
+      const merged: OpenPlaceCandidate[] = [...combinedLocal];
+      const seen = new Set<string>(
+        combinedLocal.map((item) => `${item.name.toLowerCase()}::${item.latitude.toFixed(2)},${item.longitude.toFixed(2)}`)
+      );
+      for (const item of [...photonGlobal, ...nomGlobal]) {
+        const k = `${item.name.toLowerCase()}::${item.latitude.toFixed(2)},${item.longitude.toFixed(2)}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          merged.push(item);
+        }
+      }
+      return merged.slice(0, limit);
+    },
+    undefined,
+    (items) => items.length > 0
+  );
 }
 
 /**
- * Free place list search (bounded near user when coords supplied; expands radius if sparse;
- * supports explicit global city/landmark lookup when no bias is passed).
+ * Free place list search (strictly bounded near user when coords supplied;
+ * combines Overpass category POIs + Nominatim + Photon so typos & local names resolve locally;
+ * NEVER escapes across continents when bias coordinates are provided).
  */
 export async function openSearchPlacesByText(
   rawQuery: string,
@@ -572,126 +681,353 @@ export async function openSearchPlacesByText(
   const biasKey = hasBias ? geoCacheKey(biasLat!, biasLng!, 2) : 'global';
   const cacheKey = `otext:${cleaned.toLowerCase()}:${biasKey}:${maxResultCount}`;
 
-  return searchCache.coalesce(cacheKey, async () => {
-    if (hasBias) {
-      // Strictly bounded local search first so "pharmacy" never returns a street in another country
-      const [nomLocal, photonLocal] = await Promise.all([
-        fetchNominatimSearch({
-          query: cleaned,
+  return searchCache.coalesce(
+    cacheKey,
+    async () => {
+      if (hasBias) {
+        const categoryClauses = buildOverpassCategoryClauses(cleaned);
+        // Strictly bounded local search first so "pharmacy" or typos never return a place in another country
+        const [nomLocal, photonLocal, overpassLocal] = await Promise.all([
+          fetchNominatimSearch({
+            query: cleaned,
+            biasLat,
+            biasLng,
+            radiusMeters: 6000,
+            bounded: true,
+            limit: maxResultCount,
+          }),
+          fetchPhotonSearch({
+            query: cleaned,
+            biasLat,
+            biasLng,
+            bboxRadiusMeters: 6000,
+            limit: maxResultCount,
+          }),
+          categoryClauses.length > 0
+            ? fetchOverpassClauses(biasLat!, biasLng!, 6000, categoryClauses)
+            : Promise.resolve([] as OpenPlaceCandidate[]),
+        ]);
+        const localCombined = dedupeAndSortPlaces(
+          [...overpassLocal, ...nomLocal, ...photonLocal],
           biasLat,
           biasLng,
-          radiusMeters: 6000,
-          bounded: true,
+          9000
+        );
+        if (localCombined.length > 0) {
+          return localCombined.slice(0, maxResultCount);
+        }
+
+        // Widen bounded box to 25km for sparser towns / suburbs, still strictly local
+        const [nomWide, photonWide, overpassWide] = await Promise.all([
+          fetchNominatimSearch({
+            query: cleaned,
+            biasLat,
+            biasLng,
+            radiusMeters: 25_000,
+            bounded: true,
+            limit: maxResultCount,
+          }),
+          fetchPhotonSearch({
+            query: cleaned,
+            biasLat,
+            biasLng,
+            bboxRadiusMeters: 25_000,
+            limit: maxResultCount,
+          }),
+          categoryClauses.length > 0
+            ? fetchOverpassClauses(biasLat!, biasLng!, 18_000, categoryClauses)
+            : Promise.resolve([] as OpenPlaceCandidate[]),
+        ]);
+        const wideCombined = dedupeAndSortPlaces(
+          [...overpassWide, ...nomWide, ...photonWide],
+          biasLat,
+          biasLng,
+          30_000
+        );
+        if (wideCombined.length > 0) {
+          return wideCombined.slice(0, maxResultCount);
+        }
+
+        // CRITICAL: Never leak across continents when searching around user coordinates!
+        return [];
+      }
+
+      // Global/unbounded search (ONLY when no bias coords passed, e.g. explicit remote city)
+      const [nomGlobal, photonGlobal] = await Promise.all([
+        fetchNominatimSearch({
+          query: cleaned,
+          bounded: false,
           limit: maxResultCount,
         }),
         fetchPhotonSearch({
           query: cleaned,
-          biasLat,
-          biasLng,
-          bboxRadiusMeters: 6000,
-          limit: maxResultCount,
+          limit: Math.min(6, maxResultCount),
         }),
       ]);
-      const localCombined = dedupeAndSortPlaces(
-        [...nomLocal, ...photonLocal],
-        biasLat,
-        biasLng,
-        9000
-      );
-      if (localCombined.length > 0) {
-        return localCombined.slice(0, maxResultCount);
-      }
 
-      // Widen bounded box to 18km for sparser towns / suburbs
-      const nomWide = await fetchNominatimSearch({
-        query: cleaned,
-        biasLat,
-        biasLng,
-        radiusMeters: 18_000,
-        bounded: true,
-        limit: maxResultCount,
+      const merged: OpenPlaceCandidate[] = [];
+      const seen = new Set<string>();
+      for (const item of [...nomGlobal, ...photonGlobal]) {
+        const k = `${item.name.toLowerCase()}::${item.latitude.toFixed(3)},${item.longitude.toFixed(3)}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          merged.push(item);
+        }
+      }
+      return merged.slice(0, maxResultCount);
+    },
+    undefined,
+    (items) => items.length > 0
+  );
+}
+
+export type OverpassElement = {
+  type?: 'node' | 'way' | 'relation';
+  id?: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat?: number; lon?: number };
+  tags?: Record<string, string>;
+};
+
+export function parseOverpassElement(el: OverpassElement): OpenPlaceCandidate | null {
+  const tags = el.tags;
+  if (!tags) return null;
+  const name = (tags['name:en'] || tags.name || tags['official_name'] || '').trim();
+  if (!name) return null;
+
+  const lat = typeof el.lat === 'number' ? el.lat : el.center?.lat;
+  const lng = typeof el.lon === 'number' ? el.lon : el.center?.lon;
+  if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return null;
+  }
+
+  const rawCategory =
+    tags.tourism ? 'tourism'
+      : tags.historic ? 'historic'
+        : tags.leisure ? 'leisure'
+          : tags.amenity ? 'amenity'
+            : tags.shop ? 'shop'
+              : tags.natural ? 'natural'
+                : 'place';
+  const rawType =
+    tags.tourism || tags.historic || tags.leisure || tags.amenity || tags.shop || tags.natural || '';
+  const primaryType = mapOsmTypeToPrimaryType(rawCategory, rawType);
+
+  const street = [tags['addr:housenumber'], tags['addr:street']].filter(Boolean).join(' ').trim();
+  const area = tags['addr:suburb'] || tags['addr:neighbourhood'] || tags['addr:city'] || '';
+  const address = [street, area].filter(Boolean).join(', ') || tags['addr:full'] || undefined;
+
+  const phone = tags['contact:phone'] || tags.phone || '';
+  const summaryParts = [
+    tags['description:en'] || tags.description || '',
+    tags.brand ? `Brand: ${tags.brand}` : '',
+    tags.cuisine ? `Cuisine: ${tags.cuisine.replace(/;/g, ', ')}` : '',
+    tags.dispensing === 'yes' ? 'Prescription dispensing' : '',
+    tags.emergency === 'yes' ? 'Emergency care' : '',
+    tags.wheelchair === 'yes' ? 'Wheelchair accessible' : '',
+    phone ? `Phone: ${phone}` : '',
+  ].filter(Boolean);
+
+  return {
+    id: `osm-${el.type || 'n'}-${el.id ?? `${lat.toFixed(4)}-${lng.toFixed(4)}`}`,
+    name,
+    latitude: lat,
+    longitude: lng,
+    address,
+    primaryType,
+    types: primaryType ? [primaryType] : undefined,
+    editorialSummary: summaryParts.length > 0 ? summaryParts.join(' · ') : undefined,
+    openingHours: tags.opening_hours,
+    website: tags.website || tags['contact:website'],
+    phoneNumber: phone || undefined,
+    source: 'osm',
+  };
+}
+
+export function buildOverpassNearbyQuery(
+  lat: number,
+  lng: number,
+  radiusMeters: number,
+  category: NearbyPlaceCategory = 'all'
+): string {
+  const r = Math.min(8000, Math.max(400, Math.round(radiusMeters)));
+  const pt = `${r},${lat.toFixed(5)},${lng.toFixed(5)}`;
+  const clauses: string[] = [];
+
+  if (category === 'all' || category === 'sights') {
+    clauses.push(
+      `nwr["tourism"~"attraction|viewpoint|museum|gallery|artwork|monument"](around:${pt});`,
+      `nwr["historic"~"monument|memorial|temple|palace|fort|ruins|castle|archaeological_site"](around:${pt});`,
+      `nwr["amenity"="place_of_worship"]["name"](around:${pt});`
+    );
+  }
+  if (category === 'all' || category === 'culture') {
+    clauses.push(
+      `nwr["tourism"~"museum|gallery"](around:${pt});`,
+      `nwr["amenity"~"library|theatre|arts_centre|cinema"](around:${pt});`
+    );
+  }
+  if (category === 'all' || category === 'parks') {
+    clauses.push(
+      `nwr["leisure"~"park|garden|nature_reserve|playground"](around:${pt});`,
+      `nwr["natural"~"peak|water|beach|wood"](around:${pt});`
+    );
+  }
+  if (category === 'all' || category === 'food') {
+    clauses.push(
+      `nwr["amenity"~"cafe|restaurant|bakery|fast_food|ice_cream"](around:${pt});`
+    );
+  }
+  if (category === 'all' || category === 'essentials') {
+    clauses.push(
+      `nwr["amenity"~"pharmacy|hospital|clinic|atm|bank|drinking_water|toilets|bus_station"](around:${pt});`,
+      `nwr["shop"~"supermarket|convenience|chemist|bakery|mall"](around:${pt});`
+    );
+  }
+
+  return `[out:json][timeout:8];(\n${clauses.join('\n')}\n);out center 50;`;
+}
+
+async function fetchOverpassRaw(query: string): Promise<OpenPlaceCandidate[]> {
+  const endpoints = [
+    'https://overpass-api.de/api/interpreter',
+    'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter',
+  ];
+
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'User-Agent': OSM_USER_AGENT,
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+        body: `data=${encodeURIComponent(query)}`,
+        signal: AbortSignal.timeout(7000),
       });
-      if (nomWide.length > 0) {
-        return dedupeAndSortPlaces(nomWide, biasLat, biasLng, 22_000).slice(0, maxResultCount);
+      if (!res.ok) continue;
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('text/html')) continue;
+      const data = (await res.json()) as { elements?: OverpassElement[] };
+      const parsed = (data.elements ?? [])
+        .map(parseOverpassElement)
+        .filter((item): item is OpenPlaceCandidate => item !== null);
+      if (parsed.length > 0) {
+        return parsed;
       }
+    } catch {
+      // Try next Overpass mirror
     }
+  }
+  return [];
+}
 
-    // Global/unbounded search (e.g. "Kali Mandir Biratnagar" or "San Francisco")
-    const [nomGlobal, photonGlobal] = await Promise.all([
-      fetchNominatimSearch({
-        query: cleaned,
-        biasLat,
-        biasLng,
-        bounded: false,
-        limit: maxResultCount,
-      }),
-      fetchPhotonSearch({
-        query: cleaned,
-        biasLat,
-        biasLng,
-        limit: Math.min(6, maxResultCount),
-      }),
-    ]);
+async function fetchOverpassClauses(
+  lat: number,
+  lng: number,
+  radiusMeters: number,
+  prefixes: string[]
+): Promise<OpenPlaceCandidate[]> {
+  if (prefixes.length === 0) return [];
+  const r = Math.min(18_000, Math.max(500, Math.round(radiusMeters)));
+  const pt = `${r},${lat.toFixed(5)},${lng.toFixed(5)}`;
+  const body = prefixes.map((p) => `${p}(around:${pt});`).join('\n');
+  const query = `[out:json][timeout:8];(\n${body}\n);out center 25;`;
+  return fetchOverpassRaw(query);
+}
 
-    const merged: OpenPlaceCandidate[] = [];
-    const seen = new Set<string>();
-    for (const item of [...nomGlobal, ...photonGlobal]) {
-      const k = `${item.name.toLowerCase()}::${item.latitude.toFixed(3)},${item.longitude.toFixed(3)}`;
-      if (!seen.has(k)) {
-        seen.add(k);
-        merged.push(item);
-      }
-    }
-    return merged.slice(0, maxResultCount);
-  });
+async function fetchOverpassNearby(
+  lat: number,
+  lng: number,
+  radiusMeters: number,
+  category: NearbyPlaceCategory
+): Promise<OpenPlaceCandidate[]> {
+  const query = buildOverpassNearbyQuery(lat, lng, radiusMeters, category);
+  return fetchOverpassRaw(query);
 }
 
 /**
- * Free nearby sightseeing & POI discovery using Wikipedia Geosearch + bounded Nominatim landmarks.
+ * Free nearby POI & sightseeing discovery powered by OpenStreetMap Overpass API +
+ * Wikipedia Geosearch + Nominatim/Photon fallback.
+ */
+export async function openExploreNearbyPlaces(
+  lat: number,
+  lng: number,
+  radiusMeters = 3000,
+  category: NearbyPlaceCategory = 'all'
+): Promise<OpenPlaceCandidate[]> {
+  const safeRadius = Math.min(8000, Math.max(500, Math.round(radiusMeters)));
+  const cacheKey = `oexplore:${category}:${geoCacheKey(lat, lng, 3)}:${Math.round(safeRadius / 500) * 500}`;
+
+  return nearbyCache.coalesce(
+    cacheKey,
+    async () => {
+      const includeWiki = category === 'all' || category === 'sights' || category === 'culture';
+      const [overpassItems, wikiSpots] = await Promise.all([
+        fetchOverpassNearby(lat, lng, safeRadius, category),
+        includeWiki
+          ? fetchWikipediaNearbyLandmarks(lat, lng, Math.max(3000, safeRadius), 10)
+          : Promise.resolve([] as OpenPlaceCandidate[]),
+      ]);
+
+      let pool = [...overpassItems, ...wikiSpots];
+
+      // Secondary fallback via Photon + bounded Nominatim if Overpass returned sparse/rate-limited data
+      if (pool.length < 8) {
+        const fallbackTerms =
+          category === 'food'
+            ? ['cafe', 'restaurant']
+            : category === 'essentials'
+              ? ['pharmacy', 'hospital', 'bank']
+              : category === 'parks'
+                ? ['park', 'garden']
+                : category === 'culture'
+                  ? ['museum', 'library']
+                  : ['temple', 'park', 'pharmacy', 'cafe'];
+        const extra = await Promise.all([
+          ...fallbackTerms.slice(0, 3).map((term) =>
+            fetchPhotonSearch({
+              query: term,
+              biasLat: lat,
+              biasLng: lng,
+              bboxRadiusMeters: safeRadius,
+              limit: 6,
+            })
+          ),
+          ...fallbackTerms.slice(0, 2).map((term) =>
+            fetchNominatimSearch({
+              query: term,
+              biasLat: lat,
+              biasLng: lng,
+              radiusMeters: safeRadius,
+              bounded: true,
+              limit: 6,
+            })
+          ),
+        ]);
+        pool = [...pool, ...extra.flat()];
+      }
+
+      const combined = dedupeAndSortPlaces(pool, lat, lng, Math.max(5000, safeRadius * 1.35));
+      return combined.slice(0, 24);
+    },
+    15 * 60 * 1000,
+    (items) => items.length > 0
+  );
+}
+
+/**
+ * Free nearby sightseeing & POI discovery using Overpass + Wikipedia Geosearch.
  */
 export async function openSearchNearbyLandmarks(
   lat: number,
   lng: number,
   radiusMeters = 4500
 ): Promise<OpenPlaceCandidate[]> {
-  const cacheKey = `onearby:${geoCacheKey(lat, lng, 2)}:${Math.round(radiusMeters / 500) * 500}`;
-  return nearbyCache.coalesce(cacheKey, async () => {
-    const [wikiSpots, attractions, parks, cafes] = await Promise.all([
-      fetchWikipediaNearbyLandmarks(lat, lng, Math.max(3500, radiusMeters), 10),
-      fetchNominatimSearch({
-        query: 'temple',
-        biasLat: lat,
-        biasLng: lng,
-        radiusMeters,
-        bounded: true,
-        limit: 5,
-      }),
-      fetchNominatimSearch({
-        query: 'park',
-        biasLat: lat,
-        biasLng: lng,
-        radiusMeters,
-        bounded: true,
-        limit: 5,
-      }),
-      fetchNominatimSearch({
-        query: 'cafe',
-        biasLat: lat,
-        biasLng: lng,
-        radiusMeters,
-        bounded: true,
-        limit: 4,
-      }),
-    ]);
-
-    const combined = dedupeAndSortPlaces(
-      [...wikiSpots, ...attractions, ...parks, ...cafes],
-      lat,
-      lng,
-      Math.max(6000, radiusMeters * 1.4)
-    );
-    return combined.slice(0, 18);
-  });
+  const items = await openExploreNearbyPlaces(lat, lng, radiusMeters, 'all');
+  return items.slice(0, 20);
 }
 
 type OsrmStep = {
@@ -750,19 +1086,21 @@ export async function fetchOpenWalkingRoutes(
   const coordStr = cleanPts.map((p) => `${p.lng.toFixed(5)},${p.lat.toFixed(5)}`).join(';');
   const cacheKey = `owalk:${coordStr}:${alternatives ? 'alt' : 'one'}`;
 
-  return routeCache.coalesce(cacheKey, async () => {
-    const query = `overview=full&geometries=geojson&steps=true&alternatives=${alternatives ? 'true' : 'false'}`;
-    const endpoints = [
-      `https://routing.openstreetmap.de/routed-foot/route/v1/foot/${coordStr}?${query}`,
-      `https://router.project-osrm.org/route/v1/foot/${coordStr}?${query}`,
-    ];
+  return routeCache.coalesce(
+    cacheKey,
+    async () => {
+      const query = `overview=full&geometries=geojson&steps=true&alternatives=${alternatives ? 'true' : 'false'}`;
+      const endpoints = [
+        `https://routing.openstreetmap.de/routed-foot/route/v1/foot/${coordStr}?${query}`,
+        `https://router.project-osrm.org/route/v1/foot/${coordStr}?${query}`,
+      ];
 
-    for (const url of endpoints) {
-      try {
-        const res = await fetch(url, {
-          headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'application/json' },
-          signal: AbortSignal.timeout(6500),
-        });
+      for (const url of endpoints) {
+        try {
+          const res = await fetch(url, {
+            headers: { 'User-Agent': OSM_USER_AGENT, Accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
+          });
         if (!res.ok) continue;
         const data = (await res.json()) as { code?: string; routes?: OsrmRoute[] };
         if (data.code !== 'Ok' || !Array.isArray(data.routes) || data.routes.length === 0) {
@@ -811,5 +1149,8 @@ export async function fetchOpenWalkingRoutes(
     }
 
     return [];
-  });
+    },
+    10 * 60 * 1000,
+    (routes) => routes.length > 0
+  );
 }

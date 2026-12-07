@@ -16,9 +16,41 @@ import { searchOpenPlaces, type OpenPlaceSearchItem } from '../utils/clientApi';
 
 type PlaceSearchAction = 'jump' | 'set_start' | 'add_stop';
 
+type GoogleBridgeState = {
+  placesLib: ReturnType<typeof useMapsLibrary>;
+  suggestions: google.maps.places.AutocompleteSuggestion[];
+  isLoading: boolean;
+  error: Error | null;
+  retry: () => void;
+  resetSession: () => void;
+};
+
+function GoogleAutocompleteBridge({
+  query,
+  requestOptions,
+  onSync,
+}: {
+  query: string;
+  requestOptions: Partial<google.maps.places.AutocompleteRequest>;
+  onSync: (state: GoogleBridgeState) => void;
+}) {
+  const placesLib = useMapsLibrary('places');
+  const { suggestions, isLoading, error, retry, resetSession } = useAutocompleteSuggestions(
+    query,
+    requestOptions
+  );
+
+  useEffect(() => {
+    onSync({ placesLib, suggestions, isLoading, error, retry, resetSession });
+  }, [placesLib, suggestions, isLoading, error, retry, resetSession, onSync]);
+
+  return null;
+}
+
 type PlaceSearchBarProps = {
   currentArea: string;
   biasCenter?: LatLngLiteral | null;
+  googleMapsEnabled?: boolean;
   onSelectLocation: (lat: number, lng: number, label: string, address?: string) => void;
   onSetStartLocation?: (lat: number, lng: number, label: string) => void;
   onAddStopLocation?: (lat: number, lng: number, label: string, address?: string) => void;
@@ -27,11 +59,11 @@ type PlaceSearchBarProps = {
 export function PlaceSearchBar({
   currentArea,
   biasCenter,
+  googleMapsEnabled = false,
   onSelectLocation,
   onSetStartLocation,
   onAddStopLocation,
 }: PlaceSearchBarProps) {
-  const placesLib = useMapsLibrary('places');
   const [query, setQuery] = useState('');
   const [isOpen, setIsOpen] = useState(false);
   const [forceOsmFallback, setForceOsmFallback] = useState(false);
@@ -39,16 +71,22 @@ export function PlaceSearchBar({
   const [osmLoading, setOsmLoading] = useState(false);
   const [osmFailed, setOsmFailed] = useState(false);
   const [osmRetryNonce, setOsmRetryNonce] = useState(0);
+  const [googleState, setGoogleState] = useState<GoogleBridgeState>({
+    placesLib: null,
+    suggestions: [],
+    isLoading: false,
+    error: null,
+    retry: () => {},
+    resetSession: () => {},
+  });
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Switch straight to free OpenStreetMap autocomplete once Google quota is reached
   useEffect(() => {
     const onQuota = () => setForceOsmFallback(true);
     window.addEventListener('gmp-quota-exceeded', onQuota);
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
   }, []);
 
-  // Quantize locationBias to ~1km grid so minor panning does not re-trigger autocomplete fetches
   const biasLat = biasCenter ? Number(biasCenter.lat.toFixed(2)) : null;
   const biasLng = biasCenter ? Number(biasCenter.lng.toFixed(2)) : null;
 
@@ -62,13 +100,9 @@ export function PlaceSearchBar({
     };
   }, [biasLat, biasLng]);
 
-  const { suggestions, isLoading, error, retry, resetSession } = useAutocompleteSuggestions(
-    forceOsmFallback ? '' : query,
-    requestOptions
-  );
-
   const trimmedQuery = query.trim();
-  const shouldUseOsm = forceOsmFallback || Boolean(error) || !placesLib;
+  const useGoogle = googleMapsEnabled && !forceOsmFallback;
+  const shouldUseOsm = !useGoogle || Boolean(googleState.error) || !googleState.placesLib;
 
   useEffect(() => {
     if (!shouldUseOsm || trimmedQuery.length < 2) {
@@ -96,7 +130,7 @@ export function PlaceSearchBar({
           setOsmLoading(false);
           setOsmFailed(true);
         });
-    }, 260);
+    }, 240);
 
     return () => {
       window.clearTimeout(timer);
@@ -135,9 +169,9 @@ export function PlaceSearchBar({
       setQuery('');
       setOsmResults([]);
       setIsOpen(false);
-      resetSession();
+      googleState.resetSession();
     },
-    [onAddStopLocation, onSelectLocation, onSetStartLocation, resetSession]
+    [googleState, onAddStopLocation, onSelectLocation, onSetStartLocation]
   );
 
   const handleInput = useCallback((event: FormEvent<HTMLInputElement>) => {
@@ -150,7 +184,7 @@ export function PlaceSearchBar({
       suggestion: google.maps.places.AutocompleteSuggestion,
       action: PlaceSearchAction = 'jump'
     ) => {
-      if (!placesLib || !suggestion.placePrediction) return;
+      if (!googleState.placesLib || !suggestion.placePrediction) return;
       const fallbackText = suggestion.placePrediction.text.text;
       const place = suggestion.placePrediction.toPlace();
       try {
@@ -178,7 +212,6 @@ export function PlaceSearchBar({
           setForceOsmFallback(true);
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
         }
-        // Seamless free OpenStreetMap resolution so the user's click still works
         try {
           const bias =
             biasLat !== null && biasLng !== null ? { lat: biasLat, lng: biasLng } : null;
@@ -199,9 +232,9 @@ export function PlaceSearchBar({
       }
       setQuery('');
       setIsOpen(false);
-      resetSession();
+      googleState.resetSession();
     },
-    [placesLib, biasLat, biasLng, dispatchAction, resetSession]
+    [googleState, biasLat, biasLng, dispatchAction]
   );
 
   const handleSelectOsmItem = useCallback(
@@ -216,8 +249,8 @@ export function PlaceSearchBar({
       if (event.key !== 'Enter') return;
       if (trimmedQuery.length < 2) return;
       event.preventDefault();
-      if (!shouldUseOsm && suggestions[0]) {
-        void handleSelectSuggestion(suggestions[0], 'jump');
+      if (!shouldUseOsm && googleState.suggestions[0]) {
+        void handleSelectSuggestion(googleState.suggestions[0], 'jump');
         return;
       }
       if (osmResults[0]) {
@@ -245,7 +278,7 @@ export function PlaceSearchBar({
     [
       trimmedQuery,
       shouldUseOsm,
-      suggestions,
+      googleState.suggestions,
       osmResults,
       biasLat,
       biasLng,
@@ -255,15 +288,24 @@ export function PlaceSearchBar({
   );
 
   const hasArea = Boolean(currentArea && currentArea.trim() && currentArea !== 'No location set');
-  const activeGoogle = !shouldUseOsm && suggestions.length > 0;
+  const activeGoogle = !shouldUseOsm && googleState.suggestions.length > 0;
   const activeOsm = shouldUseOsm && osmResults.length > 0;
-  const showingLoader = (shouldUseOsm ? osmLoading : isLoading) && !activeGoogle && !activeOsm;
+  const showingLoader =
+    (shouldUseOsm ? osmLoading : googleState.isLoading) && !activeGoogle && !activeOsm;
   const showingError = shouldUseOsm && osmFailed && !osmLoading && trimmedQuery.length >= 2;
   const showingEmpty =
     shouldUseOsm && !osmLoading && !osmFailed && osmResults.length === 0 && trimmedQuery.length >= 2;
 
   return (
     <div ref={containerRef} className="relative flex-1 min-w-0">
+      {useGoogle && (
+        <GoogleAutocompleteBridge
+          query={query}
+          requestOptions={requestOptions}
+          onSync={setGoogleState}
+        />
+      )}
+
       <div className="flex items-center gap-2 h-11 px-3.5 rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-md focus-within:bg-white focus-within:border-teal-600 transition-colors">
         <Search className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
         <label htmlFor="place-jump-input" className="sr-only">
@@ -276,7 +318,9 @@ export function PlaceSearchBar({
           onInput={handleInput}
           onKeyDown={handleKeyDown}
           onFocus={() => setIsOpen(true)}
-          placeholder={hasArea ? `Search near ${currentArea}...` : 'Search a city, street, or place...'}
+          placeholder={
+            hasArea ? `Search place near ${currentArea}...` : 'Search any city, cafe, temple, pharmacy...'
+          }
           className="w-full min-w-0 bg-transparent text-sm text-slate-900 placeholder:text-slate-500 focus:outline-none truncate"
           autoComplete="off"
         />
@@ -287,7 +331,7 @@ export function PlaceSearchBar({
               setQuery('');
               setOsmResults([]);
               setIsOpen(false);
-              resetSession();
+              googleState.resetSession();
             }}
             aria-label="Clear search"
             className="p-1 text-slate-500 hover:text-slate-900 rounded-md"
@@ -313,7 +357,7 @@ export function PlaceSearchBar({
                 type="button"
                 onClick={() => {
                   setOsmRetryNonce((n) => n + 1);
-                  if (!forceOsmFallback) retry();
+                  if (useGoogle) googleState.retry();
                 }}
                 className="font-medium underline hover:text-rose-900"
               >
@@ -330,7 +374,7 @@ export function PlaceSearchBar({
 
           {activeGoogle && (
             <ul role="listbox" aria-label="Suggested locations" className="divide-y divide-slate-100">
-              {suggestions.map((suggestion) => {
+              {googleState.suggestions.map((suggestion) => {
                 const pred = suggestion.placePrediction;
                 if (!pred) return null;
                 return (
@@ -365,15 +409,15 @@ export function PlaceSearchBar({
                     {onAddStopLocation && (
                       <button
                         type="button"
-                        title="Add to walking route"
-                        aria-label={`Add ${pred.text.text} as route stop`}
+                        title="Add to main walking route"
+                        aria-label={`Add ${pred.text.text} to route`}
                         onClick={() => {
                           void handleSelectSuggestion(suggestion, 'add_stop');
                         }}
-                        className="h-7 px-2 rounded-lg text-[11px] font-medium text-teal-700 hover:bg-teal-50 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                        className="h-7 px-2 rounded-lg text-[11px] font-semibold bg-teal-50 text-teal-800 hover:bg-teal-100 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                       >
                         <Plus className="w-3 h-3" aria-hidden="true" />
-                        Stop
+                        Add
                       </button>
                     )}
                   </li>
@@ -418,21 +462,21 @@ export function PlaceSearchBar({
                     {onAddStopLocation && (
                       <button
                         type="button"
-                        title="Add to walking route"
-                        aria-label={`Add ${item.name} as route stop`}
+                        title="Add to main walking route"
+                        aria-label={`Add ${item.name} to route`}
                         onClick={() => handleSelectOsmItem(item, 'add_stop')}
-                        className="h-7 px-2 rounded-lg text-[11px] font-medium text-teal-700 hover:bg-teal-50 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                        className="h-7 px-2 rounded-lg text-[11px] font-semibold bg-teal-50 text-teal-800 hover:bg-teal-100 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
                       >
                         <Plus className="w-3 h-3" aria-hidden="true" />
-                        Stop
+                        Add
                       </button>
                     )}
                   </li>
                 ))}
               </ul>
               <div className="px-3.5 py-1.5 bg-slate-50 border-t border-slate-100 text-[10px] text-slate-500 flex items-center justify-between">
-                <span>OpenStreetMap</span>
-                <span>Press Enter to select top match</span>
+                <span>OpenStreetMap (Free)</span>
+                <span>Click place to walk there or + Add</span>
               </div>
             </>
           )}

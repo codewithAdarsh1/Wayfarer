@@ -1,12 +1,14 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildOverpassNearbyQuery,
   cleanOsmSearchQuery,
   computeBoundingBox,
   formatNominatimAddress,
   formatNominatimAreaLabel,
   formatOsrmStepInstruction,
   parseNominatimItem,
+  parseOverpassElement,
   parsePhotonFeature,
 } from './services/openPlacesService.ts';
 import { extractExplicitDestination } from './services/aiGateway.ts';
@@ -27,6 +29,7 @@ describe('openPlacesService pure helpers', () => {
 
   it('strips conversational filler and typos in cleanOsmSearchQuery', () => {
     assert.equal(cleanOsmSearchQuery('find me the nearest pharmacy'), 'pharmacy');
+    assert.equal(cleanOsmSearchQuery('nearest pharmachy'), 'pharmacy');
     assert.equal(cleanOsmSearchQuery('Please show me nearnest cafe near me!'), 'cafe');
     assert.equal(cleanOsmSearchQuery('take me to a quiet park around here'), 'park');
     assert.equal(cleanOsmSearchQuery('Kali Mandir'), 'Kali Mandir');
@@ -153,5 +156,33 @@ describe('extractExplicitDestination', () => {
     assert.equal(extractExplicitDestination('nearest pharmacy near me'), null);
     assert.equal(extractExplicitDestination('quiet walk around here'), null);
     assert.equal(extractExplicitDestination('find a cafe in this area'), null);
+  });
+});
+
+describe('Overpass nearby POI query & parsing', () => {
+  it('builds category-specific Overpass queries and parses nodes/ways cleanly', () => {
+    const foodQuery = buildOverpassNearbyQuery(26.4525, 87.2718, 2500, 'food');
+    assert.ok(foodQuery.includes('cafe|restaurant'));
+    assert.ok(foodQuery.includes('2500,26.45250,87.27180'));
+
+    const parsedWay = parseOverpassElement({
+      type: 'way',
+      id: 445566,
+      center: { lat: 26.454, lon: 87.275 },
+      tags: {
+        name: 'Kali Mandir',
+        amenity: 'place_of_worship',
+        'addr:street': 'Main Road',
+        'addr:city': 'Biratnagar',
+        opening_hours: '05:00-21:00',
+      },
+    });
+    assert.ok(parsedWay);
+    assert.equal(parsedWay.id, 'osm-way-445566');
+    assert.equal(parsedWay.name, 'Kali Mandir');
+    assert.equal(parsedWay.primaryType, 'hindu_temple');
+    assert.equal(parsedWay.address, 'Main Road, Biratnagar');
+    assert.equal(parsedWay.openingHours, '05:00-21:00');
+    assert.equal(parseOverpassElement({ type: 'node', id: 1, lat: 26.4, lon: 87.2, tags: {} }), null);
   });
 });

@@ -431,7 +431,7 @@ export function RouteLayer({
   };
 
   const stopsKey = serializeStopsKey(stops);
-  const includeOrigin = shouldIncludeOriginInRoute(originLocation, stops);
+  const includeOrigin = shouldIncludeOriginInRoute(originLocation, stops, 40_000);
   const originKey = includeOrigin ? quantizeRouteOrigin(originLocation) : 'none';
   const reportsKey = serializeReportsKey(reports);
   const avoidIndoorKey = routeProfile === 'accessible' ? 'noindoor' : 'any';
@@ -452,7 +452,7 @@ export function RouteLayer({
     if (stopsRef.current.length > 0 && typeof google !== 'undefined') {
       const bounds = new google.maps.LatLngBounds();
       stopsRef.current.forEach((s) => bounds.extend({ lat: s.latitude, lng: s.longitude }));
-      if (originRef.current && shouldIncludeOriginInRoute(originRef.current, stopsRef.current)) {
+      if (originRef.current && shouldIncludeOriginInRoute(originRef.current, stopsRef.current, 40_000)) {
         bounds.extend(originRef.current);
       }
       map.fitBounds(bounds, pad);
@@ -463,7 +463,7 @@ export function RouteLayer({
   useEffect(() => {
     if (!map || candidatesRef.current.length === 0) return;
     if (selectedAlternativeId && selectedAlternativeId === activeCandidateIdRef.current) return;
-    const useLiveOrigin = shouldIncludeOriginInRoute(originRef.current, stopsRef.current);
+    const useLiveOrigin = shouldIncludeOriginInRoute(originRef.current, stopsRef.current, 40_000);
     renderScoredCandidates(
       candidatesRef.current,
       profileRef.current,
@@ -483,7 +483,7 @@ export function RouteLayer({
     const activeReports = reportsRef.current;
     const profile = profileRef.current;
     const roundTrip = roundTripRef.current;
-    const useLiveOrigin = shouldIncludeOriginInRoute(liveOrigin, list);
+    const useLiveOrigin = shouldIncludeOriginInRoute(liveOrigin, list, 40_000);
 
     if (list.length === 0 || (list.length === 1 && !useLiveOrigin)) {
       clearPolylines();
@@ -500,7 +500,6 @@ export function RouteLayer({
     }
 
     if (!map) return;
-    if (!routesLib && !quotaTrippedRef.current) return;
 
     // Only include hazard IDs in the fetch key so positive report tweaks don't burn API quota
     const hazardFetchKey = activeReports
@@ -690,7 +689,7 @@ export function RouteLayer({
       };
 
       activePromise = (async (): Promise<CachedCandidate[]> => {
-        if (quotaTrippedRef.current || !routesLib) {
+        if (quotaTrippedRef.current || !routesLib?.Route?.computeRoutes) {
           return computeViaOsrmFallback();
         }
 
@@ -842,6 +841,115 @@ export function RouteLayer({
     onErrorRef.current?.(null);
     onLoadingRef.current?.(true);
 
+    const drawDirectFootpathFallback = (showUnavailableNote: boolean) => {
+      const fbOrigin: LatLngLiteral =
+        useLiveOrigin && liveOrigin
+          ? { lat: liveOrigin.lat, lng: liveOrigin.lng }
+          : { lat: list[0].latitude, lng: list[0].longitude };
+      const fbDest: LatLngLiteral = roundTrip
+        ? fbOrigin
+        : { lat: list[list.length - 1].latitude, lng: list[list.length - 1].longitude };
+      const fbMids = roundTrip
+        ? useLiveOrigin
+          ? list
+          : list.slice(1)
+        : useLiveOrigin
+          ? list.slice(0, -1)
+          : list.slice(1, -1);
+      const waypoints: LatLngLiteral[] = [
+        fbOrigin,
+        ...fbMids.map((s) => ({ lat: s.latitude, lng: s.longitude })),
+        fbDest,
+      ];
+      const legMeters = waypoints
+        .slice(1)
+        .map((pt, i) => haversineDistanceMeters(waypoints[i], pt));
+      const maxLegKm = legMeters.length > 0 ? Math.max(...legMeters) / 1000 : 0;
+
+      if (maxLegKm > 45 || waypoints.length < 2) {
+        clearPolylines();
+        onSummaryRef.current(null);
+        if (maxLegKm > 45) {
+          onErrorRef.current?.(
+            `Destination is ${Math.round(maxLegKm).toLocaleString()} km apart — too far for a single walking route.`
+          );
+        }
+        return;
+      }
+
+      const fallbackPoly = new google.maps.Polyline({
+        path: waypoints,
+        map,
+        clickable: false,
+        strokeColor: '#0F766E',
+        strokeOpacity: 0,
+        strokeWeight: 4.5,
+        zIndex: 58,
+        icons: [
+          {
+            icon: {
+              path: 'M 0,-1 0,1',
+              strokeOpacity: 0.88,
+              scale: 3.5,
+            },
+            offset: '0',
+            repeat: '12px',
+          },
+        ],
+      });
+      clearPolylines();
+      polylinesRef.current = [fallbackPoly];
+
+      if (typeof google !== 'undefined' && google.maps?.LatLngBounds) {
+        const bounds = new google.maps.LatLngBounds();
+        waypoints.forEach((pt) => bounds.extend(pt));
+        lastViewportRef.current = bounds;
+        map.fitBounds(bounds, getResponsiveMapPadding(mobileBottomPadRef.current));
+      }
+
+      const totalMeters = Math.round(legMeters.reduce((sum, m) => sum + m, 0) * 1.2);
+      const totalDurationMs = Math.round((totalMeters / 78) * 60_000);
+      const quality = evaluateRouteQuality({
+        path: waypoints,
+        steps: [],
+        reports: activeReports,
+        profile,
+        durationMillis: totalDurationMs,
+      });
+      onSummaryRef.current({
+        distanceMeters: totalMeters,
+        durationMillis: totalDurationMs,
+        includesOrigin: useLiveOrigin,
+        isRoundTrip: roundTrip,
+        profile,
+        selectedAlternativeId: 'direct-fallback',
+        alternatives: [
+          {
+            id: 'direct-fallback',
+            label: 'Estimated footpath',
+            distanceMeters: totalMeters,
+            durationMillis: totalDurationMs,
+            isDetour: false,
+            detourDeltaMinutes: 0,
+            quality,
+          },
+        ],
+        legs: legMeters.map((m) => ({
+          distanceMeters: Math.round(m * 1.2),
+          durationMillis: Math.round(((m * 1.2) / 78) * 60_000),
+          steps: [],
+        })),
+        quality,
+        routeMidpoint: getPolylineMidpoint(waypoints),
+        computedAt: Date.now(),
+      });
+      onErrorRef.current?.(
+        showUnavailableNote
+          ? 'Street path unavailable for this segment — showing estimated direct walking line.'
+          : null
+      );
+    };
+
     activePromise
       .then((candidates) => {
         if (cancelled) return;
@@ -853,24 +961,7 @@ export function RouteLayer({
         onLoadingRef.current?.(false);
 
         if (candidates.length === 0) {
-          clearPolylines();
-          onSummaryRef.current(null);
-          const maxLegKm =
-            stopsRef.current.length >= 2
-              ? Math.max(
-                  ...stopsRef.current.slice(1).map((s, i) =>
-                    haversineDistanceMeters(
-                      { lat: stopsRef.current[i].latitude, lng: stopsRef.current[i].longitude },
-                      { lat: s.latitude, lng: s.longitude }
-                    )
-                  )
-                ) / 1000
-              : 0;
-          if (maxLegKm > 50) {
-            onErrorRef.current?.(
-              `Stops are ${Math.round(maxLegKm).toLocaleString()} km apart — too far for a single walking route. Remove a distant stop or start a new tour.`
-            );
-          }
+          drawDirectFootpathFallback(true);
           return;
         }
         onErrorRef.current?.(null);
@@ -905,24 +996,7 @@ export function RouteLayer({
         if (isQuotaExceededPayload(0, msg)) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
         }
-        clearPolylines();
-        onSummaryRef.current(null);
-        const maxLegKm =
-          stopsRef.current.length >= 2
-            ? Math.max(
-                ...stopsRef.current.slice(1).map((s, i) =>
-                  haversineDistanceMeters(
-                    { lat: stopsRef.current[i].latitude, lng: stopsRef.current[i].longitude },
-                    { lat: s.latitude, lng: s.longitude }
-                  )
-                )
-              ) / 1000
-            : 0;
-        onErrorRef.current?.(
-          maxLegKm > 50
-            ? `Stops are ${Math.round(maxLegKm).toLocaleString()} km apart — too far for a single walking route. Remove a distant stop or start a new tour.`
-            : 'Unable to compute walking route for these stops. Try adjusting a stop or click Retry.'
-        );
+        drawDirectFootpathFallback(true);
       });
 
     return () => {

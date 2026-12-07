@@ -1,4 +1,5 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config({ override: true });
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,14 +10,17 @@ import {
   handleGuideAnswer,
   synthesizeSpeech,
   transcribeAudio,
+  verifyGroqApiKey,
 } from './server/services/aiGateway.ts';
 import {
+  exploreNearbyPlaces,
+  fetchGooglePlaceDetailsById,
+  fetchGoogleWalkingRoutes,
   findAlternativePlaces,
   getPlacesCacheStats,
   isGooglePlacesQuotaFallbackActive,
   MapsQuotaError,
   reverseGeocode,
-  searchNearbyLandmarks,
 } from './server/services/placesService.ts';
 import {
   fetchOpenWalkingRoutes,
@@ -50,7 +54,8 @@ const answerSchema = z.object({
   userLongitude: z.number().min(-180).max(180).optional(),
   routeProfile: routeProfileEnum.optional(),
   isFirstRequest: z.boolean().default(false),
-  preferredProvider: z.enum(['gemini', 'openai']).optional(),
+  preferredProvider: z.enum(['groq', 'gemini', 'openai', 'local']).optional(),
+  groqApiKey: z.string().max(240).optional(),
   mode: z.enum(['tour', 'story']).optional(),
   targetStopName: z.string().max(200).optional(),
   stopContext: z
@@ -105,7 +110,8 @@ const verifyReportSchema = z.object({
 const transcribeSchema = z.object({
   audioBase64: z.string().min(10),
   mimeType: z.string().default('audio/webm'),
-  provider: z.enum(['gemini', 'openai']).optional(),
+  provider: z.enum(['groq', 'gemini', 'openai', 'local']).optional(),
+  groqApiKey: z.string().max(240).optional(),
 });
 
 const ttsSchema = z.object({
@@ -152,6 +158,12 @@ async function startServer() {
     res.json(getServiceCapabilities());
   });
 
+  app.post('/api/ai/test-groq', async (req, res) => {
+    const key = typeof req.body?.groqApiKey === 'string' ? req.body.groqApiKey : undefined;
+    const result = await verifyGroqApiKey(key);
+    return res.json(result);
+  });
+
   app.get('/api/geocode/reverse', async (req, res) => {
     const lat = Number(req.query.lat);
     const lng = Number(req.query.lng);
@@ -172,14 +184,20 @@ async function startServer() {
     }
   });
 
+  const nearbyCategoryEnum = z.enum(['all', 'sights', 'food', 'parks', 'essentials', 'culture']);
+
   app.get('/api/places/nearby', async (req, res) => {
     const lat = Number(req.query.lat);
     const lng = Number(req.query.lng);
     if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
       return res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
     }
+    const rawRadius = Number(req.query.radius);
+    const radius = Number.isFinite(rawRadius) ? Math.min(8000, Math.max(500, rawRadius)) : 3000;
+    const catParsed = nearbyCategoryEnum.safeParse(req.query.category);
+    const category = catParsed.success ? catParsed.data : 'all';
     try {
-      const places = await searchNearbyLandmarks(lat, lng, 3500);
+      const places = await exploreNearbyPlaces(lat, lng, radius, category);
       return res.json({ places, usingOsmFallback: isGooglePlacesQuotaFallbackActive() });
     } catch (err) {
       if (err instanceof MapsQuotaError) {
@@ -210,13 +228,36 @@ async function startServer() {
     }
   });
 
-  // Free OSRM foot routing backup when Google Routes API hits demo quota
+  app.get('/api/places/details', async (req, res) => {
+    const placeId = typeof req.query.placeId === 'string' ? req.query.placeId.trim() : '';
+    if (!placeId) {
+      return res.status(400).json({ error: 'placeId is required.' });
+    }
+    try {
+      const place = await fetchGooglePlaceDetailsById(placeId);
+      if (!place) {
+        return res.status(404).json({ error: 'Place details unavailable.' });
+      }
+      return res.json({ place });
+    } catch {
+      return res.status(500).json({ error: 'Failed to load place details.' });
+    }
+  });
+
+  // Walking routing endpoint: uses Google Routes REST API when configured, with automatic OSRM fallback
   app.post('/api/routes/walk', async (req, res) => {
     const parsed = walkRouteSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: 'Valid waypoints array (2-14 points) required.' });
     }
     try {
+      const googleRoutes = await fetchGoogleWalkingRoutes(
+        parsed.data.waypoints,
+        parsed.data.alternatives
+      );
+      if (googleRoutes.length > 0) {
+        return res.json({ routes: googleRoutes, source: 'google' });
+      }
       const routes = await fetchOpenWalkingRoutes(parsed.data.waypoints, parsed.data.alternatives);
       return res.json({ routes, source: 'osrm' });
     } catch {

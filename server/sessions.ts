@@ -7,18 +7,28 @@ export type ConversationTurn = {
   content: string;
 };
 
+export type SavedSessionRoute = {
+  id: string;
+  label: string;
+  createdAt: number;
+  stops: LandmarkStop[];
+};
+
 export type TourSession = {
   id: string;
   language: string;
   conversation: ConversationTurn[];
   preferences: UserPreferences;
   activeStops: LandmarkStop[];
+  activeTourTheme?: string;
+  savedRoutes: SavedSessionRoute[];
   updatedAt: number;
 };
 
 const MAX_SESSIONS = 2000;
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000;
 const MAX_HISTORY_TURNS = 16;
+const MAX_SAVED_SESSION_ROUTES = 10;
 
 export class SessionManager {
   private readonly sessions = new Map<string, TourSession>();
@@ -49,10 +59,36 @@ export class SessionManager {
       conversation: [],
       preferences: createEmptyPreferences(),
       activeStops: [],
+      savedRoutes: [],
       updatedAt: Date.now(),
     };
     this.sessions.set(id, session);
     return session;
+  }
+
+  archiveRoute(session: TourSession, stops: LandmarkStop[], label?: string): void {
+    const cleanStops = stops.filter((s) => Number.isFinite(s.latitude) && Number.isFinite(s.longitude));
+    if (cleanStops.length === 0) return;
+    const signature = cleanStops.map((s) => s.name.trim().toLowerCase()).join('|');
+    const cleanLabel =
+      label?.trim() ||
+      (cleanStops.length === 1
+        ? cleanStops[0].name
+        : `${cleanStops[0].name} + ${cleanStops.length - 1} stops`);
+    // Remove identical duplicate snapshot so latest label moves to top
+    session.savedRoutes = session.savedRoutes.filter(
+      (r) => r.stops.map((s) => s.name.trim().toLowerCase()).join('|') !== signature
+    );
+    session.savedRoutes.unshift({
+      id: `route-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label: cleanLabel,
+      createdAt: Date.now(),
+      stops: cleanStops.map((s) => ({ ...s })),
+    });
+    if (session.savedRoutes.length > MAX_SAVED_SESSION_ROUTES) {
+      session.savedRoutes = session.savedRoutes.slice(0, MAX_SAVED_SESSION_ROUTES);
+    }
+    session.updatedAt = Date.now();
   }
 
   reset(sessionId?: string): TourSession {

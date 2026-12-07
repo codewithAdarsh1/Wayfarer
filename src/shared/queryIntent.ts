@@ -1,4 +1,4 @@
-import type { ResultDisplayMode } from './types';
+import type { ResultDisplayMode, RouteMutationType, UiDirectives } from './types';
 
 export type QueryIntentAnalysis = {
   /** Deterministic hint inferred directly from user phrasing (null = defer to AI model). */
@@ -30,7 +30,7 @@ const MULTI_STOP_CHAIN_RE =
   /\b(and then|then go to|then visit|after that|followed by|on the way to|stop at .+ then|stops?)\b/i;
 
 const SINGULAR_ERRAND_RE =
-  /\b(pharmacy|pharmcy|farmacy|chemist|medical store|medicine|medicines|drugstore|hospital|clinic|doctor|dentist|emergency|atm|bank|cash|buy water|bottle of water|water bottle|need water|snacks?|grocery|supermarket|convenience store|petrol pump|gas station|fuel|toilet|restroom|washroom|bathroom|police station|post office|bus stop|metro station|train station|airport|taxi stand|hardware store|mobile shop|repair shop|laundry|barber|salon|gym|bakery|bookstore|library|cinema|theater|theatre|coffee shop|cafe|restaurant|hotel)\b/i;
+  /\b(pharmacy|pharmachy|pharamcy|pharmasy|phrmacy|pharmcy|farmacy|chemist|medical store|aushadhi|medicine|medicines|drugstore|hospital|clinic|doctor|dentist|emergency|atm|bank|cash|buy water|bottle of water|water bottle|need water|snacks?|grocery|supermarket|market|bazar|bazaar|mandi|haat|vegetable|vegetables|sabji|tarkari|mart|convenience store|petrol pump|gas station|fuel|toilet|restroom|washroom|bathroom|police station|post office|bus stop|metro station|train station|airport|taxi stand|hardware store|mobile shop|repair shop|laundry|barber|salon|gym|bakery|bookstore|library|cinema|theater|theatre|coffee shop|cafe|restaurant|hotel)\b/i;
 
 const DIRECT_SINGLE_NAV_RE =
   /^\s*(take me to|navigate to|directions? to|route to|walk to|go to|how (?:do i |to )?get to|bring me to|lead me to|find (?:me )?(?:a|an|the))\b/i;
@@ -302,4 +302,148 @@ export function isOpenTripGreeting(rawQuery: string): { isOpen: boolean; destina
     isOpen: true,
     destination: cityMatch?.[1]?.trim(),
   };
+}
+
+export type RouteMutationIntent = {
+  mutation: RouteMutationType;
+  keepStopNames: string[];
+  removeStopNames: string[];
+  addQuery?: string;
+};
+
+function matchActiveStopByPhrase(phrase: string, activeStopNames: string[]): string[] {
+  const clean = phrase.trim().toLowerCase();
+  if (!clean) return [];
+  const matched: string[] = [];
+
+  // Match explicit "stop 2" / "stop #1"
+  const numRe = /\bstop\s*#?\s*(\d+)\b/gi;
+  let numMatch: RegExpExecArray | null;
+  while ((numMatch = numRe.exec(clean)) !== null) {
+    const idx = Number(numMatch[1]) - 1;
+    if (idx >= 0 && idx < activeStopNames.length) {
+      matched.push(activeStopNames[idx]);
+    }
+  }
+
+  for (const name of activeStopNames) {
+    const lower = name.toLowerCase();
+    if (clean.includes(lower) || lower.includes(clean)) {
+      if (!matched.includes(name)) matched.push(name);
+      continue;
+    }
+    const tokens = clean.split(/\s+/).filter((t) => t.length >= 3);
+    if (tokens.some((t) => lower.includes(t))) {
+      if (!matched.includes(name)) matched.push(name);
+    }
+  }
+  return matched;
+}
+
+/**
+ * Understands unpredictable human trip-editing commands like:
+ * - "add a cafe to my route" / "also visit Central Park"
+ * - "keep Kali Mandir and remove the rest"
+ * - "remove stop 2" / "drop the museum"
+ */
+export function parseRouteMutationIntent(
+  rawQuery: string,
+  activeStopNames: string[] = []
+): RouteMutationIntent | null {
+  const query = rawQuery.trim().replace(/\s+/g, ' ');
+  if (!query || activeStopNames.length === 0) return null;
+
+  // 1. "keep X (and ...)"
+  const keepMatch = /\bkeep\s+(?:only\s+)?([^.,;!?]+?)(?:\s+(?:and|then|but)\s+(.+))?$/i.exec(
+    query
+  );
+  if (keepMatch) {
+    const kept = matchActiveStopByPhrase(keepMatch[1], activeStopNames);
+    const tail = keepMatch[2]?.trim() || '';
+    const wantsRemoveRest = /\b(remove|drop|clear|delete|replace|change)\b/i.test(tail) || /\bonly\b/i.test(query);
+    if (kept.length > 0 || wantsRemoveRest) {
+      return {
+        mutation: 'keep_and_update',
+        keepStopNames: kept,
+        removeStopNames: activeStopNames.filter((n) => !kept.includes(n)),
+        addQuery: !wantsRemoveRest && tail ? tail : undefined,
+      };
+    }
+  }
+
+  // 2. "remove / drop / delete / skip / don't want X"
+  const removeMatch =
+    /\b(?:remove|drop|delete|cut|skip|exclude|don'?t want|do not want|take out|hide)\s+(?:the\s+)?([^.!?;]+)$/i.exec(
+      query
+    );
+  if (removeMatch && !/\b(zone|zones|report|reports|circle|circles|option|options|distraction|everything|all)\b/i.test(removeMatch[1])) {
+    const removed = matchActiveStopByPhrase(removeMatch[1], activeStopNames);
+    if (removed.length > 0) {
+      return {
+        mutation: 'remove_stops',
+        keepStopNames: activeStopNames.filter((n) => !removed.includes(n)),
+        removeStopNames: removed,
+      };
+    }
+  }
+
+  // 3. "add X" / "also visit X" / "include X on the way" / "stop by X too"
+  const addPatterns = [
+    /^(?:please\s+)?(?:add|include|append|insert)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\s+(?:to\s+(?:my|the)\s+(?:route|tour|trip|walk|main route)|on the way|along the way|too|as well))?[.!?]*$/i,
+    /\b(?:also\s+(?:visit|go to|stop at|add|include)|stop\s+by)\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\s+(?:too|as well|on the way|along the way))?[.!?]*$/i,
+    /^(.+?)\s+(?:on the way|along the way|to my route|to the route)[.!?]*$/i,
+  ];
+  for (const re of addPatterns) {
+    const m = re.exec(query);
+    if (m?.[1]) {
+      const target = m[1].trim();
+      if (target.length >= 2 && !/\b(stop on map|more detail)\b/i.test(target)) {
+        return {
+          mutation: 'append_stops',
+          keepStopNames: activeStopNames,
+          removeStopNames: [],
+          addQuery: target,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Parses distraction-free UI / screen-control requests from natural chat.
+ */
+export function parseUiDirectives(rawQuery: string): UiDirectives | null {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return null;
+  const directives: UiDirectives = {};
+  let hasAny = false;
+
+  if (/\b(hide|remove|turn off|no)\b[^.!?]{0,20}\b(zones?|circles?|reports?|hazards?|clutter)\b/.test(q)) {
+    directives.showZones = false;
+    hasAny = true;
+  } else if (/\b(show|turn on)\b[^.!?]{0,20}\b(zones?|circles?|reports?)\b/.test(q)) {
+    directives.showZones = true;
+    hasAny = true;
+  }
+
+  if (/\b(no distraction|distraction[- ]?free|clean map|focus mode|minimal view|just show (?:the )?map|hide (?:everything|panel|sidebar))\b/.test(q)) {
+    directives.focusMode = true;
+    directives.clearOptions = true;
+    directives.showZones = false;
+    hasAny = true;
+  }
+
+  if (/\b(clear options|hide options|dismiss options)\b/.test(q)) {
+    directives.clearOptions = true;
+    hasAny = true;
+  }
+
+  if (/\b(show|open|browse|see)\s+(?:the\s+)?nearby(?:\s+places)?\b/.test(q)) {
+    directives.openTab = 'nearby';
+    hasAny = true;
+  }
+
+  return hasAny ? directives : null;
 }

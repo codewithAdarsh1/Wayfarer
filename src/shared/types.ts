@@ -44,6 +44,30 @@ export type PathQualityReport = {
   isUserOwned?: boolean;
 };
 
+export type AiProviderId = 'groq' | 'gemini' | 'openai' | 'local';
+
+export type NearbyPlaceCategory =
+  | 'all'
+  | 'sights'
+  | 'food'
+  | 'parks'
+  | 'essentials'
+  | 'culture';
+
+export type RouteMutationType =
+  | 'replace_all'
+  | 'append_stops'
+  | 'keep_and_update'
+  | 'remove_stops'
+  | 'modify_only';
+
+export type UiDirectives = {
+  showZones?: boolean;
+  focusMode?: boolean;
+  clearOptions?: boolean;
+  openTab?: 'chat' | 'nearby' | 'route';
+};
+
 export type LandmarkStop = {
   id: string;
   name: string;
@@ -59,6 +83,10 @@ export type LandmarkStop = {
   googleMapsUri?: string;
   summary?: string;
   reviewHighlights?: string[];
+  openingHours?: string;
+  website?: string;
+  phoneNumber?: string;
+  source?: 'google' | 'osm' | 'wikipedia' | 'manual';
   walkingMinutesFromPrev?: number;
   legDistanceMeters?: number;
   visited?: boolean;
@@ -80,6 +108,7 @@ export type UserPreferences = {
   voiceName?: GuideVoiceName;
   speechRate?: number;
   preferredLanguage?: string;
+  cleanMapMode?: boolean;
   age?: string;
   education?: string;
   profession?: string;
@@ -113,6 +142,7 @@ export type GuideMessage = {
   selectedOptionId?: string;
   alternativeOptions?: LandmarkStop[];
   routeActionApplied?: string;
+  providerNotice?: string;
 };
 
 export type GuideAnswerResponse = {
@@ -127,22 +157,28 @@ export type GuideAnswerResponse = {
   estimatedWalkMinutes?: number;
   followUpSuggestions: string[];
   preferences: UserPreferences;
-  providerUsed: 'gemini' | 'openai';
+  providerUsed: AiProviderId;
+  providerNotice?: string;
   latencyMs: number;
   quotaExceeded?: boolean;
   recommendedProfile?: RouteProfile;
   routeAction?: GuideRouteAction;
+  routeMutation?: RouteMutationType;
+  keepStopNames?: string[];
+  removeStopNames?: string[];
+  uiDirectives?: UiDirectives;
   replaceTargetName?: string;
   detectedReportCategory?: PathReportCategory;
 };
 
 export type ServiceCapabilities = {
+  groq: boolean;
   gemini: boolean;
   maps: boolean;
   openai: boolean;
   elevenlabs: boolean;
   ttsProviders: Array<'gemini' | 'elevenlabs' | 'browser'>;
-  aiProviders: Array<'gemini' | 'openai'>;
+  aiProviders: AiProviderId[];
 };
 
 export type RouteStepInfo = {

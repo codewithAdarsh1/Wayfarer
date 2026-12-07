@@ -13,6 +13,30 @@ const PREFERENCES_KEY = 'wayfarer_preferences_v1';
 const DRAFT_TOUR_KEY = 'wayfarer_active_draft_v1';
 const PATH_REPORTS_KEY = 'wayfarer_path_reports_v1';
 const MANUAL_PIN_KEY = 'wayfarer_manual_start_pin_v1';
+const GROQ_KEY_STORAGE = 'wayfarer_groq_api_key_v1';
+
+export function loadStoredGroqApiKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (window.localStorage.getItem(GROQ_KEY_STORAGE) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function persistStoredGroqApiKey(key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const clean = key.trim();
+    if (!clean) {
+      window.localStorage.removeItem(GROQ_KEY_STORAGE);
+    } else {
+      window.localStorage.setItem(GROQ_KEY_STORAGE, clean);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export type ActiveTourDraft = {
   areaLabel: string;

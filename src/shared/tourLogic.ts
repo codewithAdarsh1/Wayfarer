@@ -11,6 +11,20 @@ import type {
 
 const EARTH_RADIUS_METERS = 6371000;
 
+export function sanitizeApiKey(raw: string | undefined | null): string {
+  const val = (raw ?? '').trim();
+  if (!val) return '';
+  if (
+    /^MY_/i.test(val) ||
+    /^YOUR_/i.test(val) ||
+    /^<.*>$/.test(val) ||
+    /^(placeholder|changeme|none|null|undefined|test)$/i.test(val)
+  ) {
+    return '';
+  }
+  return val;
+}
+
 export function createEmptyPreferences(): UserPreferences {
   return {
     likes: [],
@@ -23,6 +37,7 @@ export function createEmptyPreferences(): UserPreferences {
     voiceName: 'Kore',
     speechRate: 1.0,
     preferredLanguage: 'Auto',
+    cleanMapMode: false,
   };
 }
 
@@ -382,6 +397,10 @@ export function mergePreferences(
     speechRate: nextRate,
     preferredLanguage:
       incoming.preferredLanguage?.trim() || current.preferredLanguage || 'Auto',
+    cleanMapMode:
+      typeof incoming.cleanMapMode === 'boolean'
+        ? incoming.cleanMapMode
+        : Boolean(current.cleanMapMode),
     age: incoming.age?.trim() || current.age,
     education: incoming.education?.trim() || current.education,
     profession: incoming.profession?.trim() || current.profession,

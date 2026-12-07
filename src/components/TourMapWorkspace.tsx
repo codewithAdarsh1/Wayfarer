@@ -20,6 +20,7 @@ import {
   LocateFixed,
   MapPin,
   Maximize2,
+  MessageSquare,
   Navigation,
   Plus,
   ThumbsUp,
@@ -27,10 +28,12 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiProviderId,
   GuideMessage,
   GuideVoiceName,
   LandmarkStop,
   LatLngLiteral,
+  NearbyPlaceCategory,
   PathQualityReport,
   PathReportCategory,
   RouteProfile,
@@ -46,6 +49,7 @@ import {
   estimateWalkingMinutes,
   formatCategoryLabel,
   formatDistance,
+  formatDuration,
   formatGeolocationError,
   geoCacheKey,
   haversineDistanceMeters,
@@ -84,7 +88,9 @@ import {
 import {
   deletePathReportApi,
   fetchAlternativeStops,
+  fetchNearbyPlaces,
   fetchPathReports,
+  fetchPlaceDetailsById,
   fetchReverseGeocode,
   requestGuideAnswer,
   resetGuideSession,
@@ -94,15 +100,19 @@ import {
 import { playGuideSpeech, stopActiveSpeech } from '../utils/speechPlayer';
 import {
   loadSavedTours,
+  loadStoredGroqApiKey,
+  loadStoredManualPin,
   loadStoredPathReports,
   loadStoredPreferences,
   persistActiveDraft,
   persistManualPin,
   persistPathReports,
   persistSavedTours,
+  persistStoredGroqApiKey,
   persistStoredPreferences,
 } from '../utils/storage';
 import { AdvancedMarkerWithRef } from './AdvancedMarkerWithRef';
+import { FreeMapCanvas } from './FreeMapCanvas';
 import { LandmarkDetailCard } from './LandmarkDetailCard';
 import { PathReportsLayer } from './PathReportsLayer';
 import { PlaceSearchBar } from './PlaceSearchBar';
@@ -488,7 +498,17 @@ export function TourMapWorkspace({
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const [mobileSheetSnap, setMobileSheetSnap] = useState<MobileSheetSnap>('peek');
   const mobileSheetSnapRef = useRef<MobileSheetSnap>('peek');
-  const [preferredAiProvider, setPreferredAiProvider] = useState<'gemini' | 'openai'>('gemini');
+  const [preferredAiProvider, setPreferredAiProvider] = useState<AiProviderId>('groq');
+  const [groqApiKey, setGroqApiKey] = useState<string>(() => loadStoredGroqApiKey());
+  const [isDesktopSidebarCollapsed, setIsDesktopSidebarCollapsed] = useState(false);
+
+  const [nearbyPlaces, setNearbyPlaces] = useState<LandmarkStop[]>([]);
+  const [nearbyCategory, setNearbyCategory] = useState<NearbyPlaceCategory>('all');
+  const [isLoadingNearby, setIsLoadingNearby] = useState(false);
+  const [showNearbyPins, setShowNearbyPins] = useState(true);
+  const [nearbyFetchedCenter, setNearbyFetchedCenter] = useState<LatLngLiteral | null>(null);
+  const [nearbyRefreshNonce, setNearbyRefreshNonce] = useState(0);
+  const [previewPlace, setPreviewPlace] = useState<LandmarkStop | null>(null);
 
   const [locationFix, setLocationFix] = useState<StabilizedLocationFix | null>(null);
   const [followMode, setFollowMode] = useState<'free' | 'follow'>('free');
@@ -551,18 +571,22 @@ export function TourMapWorkspace({
   }, [preferences]);
 
   useEffect(() => {
+    persistStoredGroqApiKey(groqApiKey);
+  }, [groqApiKey]);
+
+  useEffect(() => {
+    if (preferences.cleanMapMode) {
+      setShowReportsOnMap(false);
+    }
+  }, [preferences.cleanMapMode]);
+
+  useEffect(() => {
     persistSavedTours(savedTours);
   }, [savedTours]);
 
   useEffect(() => {
     persistPathReports(reports);
   }, [reports]);
-
-  // Wipe any legacy cached location/draft keys on startup (explicitly saved tours remain untouched!)
-  useEffect(() => {
-    persistManualPin(null);
-    persistActiveDraft(null);
-  }, []);
 
   // Sync nearby server path quality reports once the user has an active location
   useEffect(() => {
@@ -594,9 +618,8 @@ export function TourMapWorkspace({
   }, [mapClickMode]);
 
   const reverseGeocodeSafe = useCallback((lat: number, lng: number, force = false) => {
-    const key = geoCacheKey(lat, lng, 2);
+    const key = geoCacheKey(lat, lng, 3);
     if (!force && key === lastGeocodedKeyRef.current) return;
-    lastGeocodedKeyRef.current = key;
 
     if (geocodeAbortRef.current) {
       geocodeAbortRef.current.abort();
@@ -607,12 +630,42 @@ export function TourMapWorkspace({
     void fetchReverseGeocode(lat, lng, controller.signal)
       .then((address) => {
         if (controller.signal.aborted || !address) return;
+        const isCoordFallback = /^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(address.trim());
+        if (!isCoordFallback) {
+          lastGeocodedKeyRef.current = key;
+        }
         setCurrentArea(address);
       })
       .catch(() => {
         // Aborted or transient failure
       });
   }, []);
+
+  // Clear legacy draft tours on startup, while preserving user's recent manual pin (< 24h)
+  // so desktop users aren't snapped back to an ISP hub (e.g. Chhatarpur) on every reload!
+  useEffect(() => {
+    persistActiveDraft(null);
+    const savedPin = loadStoredManualPin();
+    if (savedPin && Date.now() - savedPin.savedAt < 24 * 60 * 60 * 1000) {
+      const fix = createManualPinFix(savedPin.position, savedPin.savedAt);
+      locationFixRef.current = fix;
+      hasCenteredLiveRef.current = true;
+      setLocationFix(fix);
+      setHasActiveLocation(true);
+      setBiasCenter(fix.position);
+      if (savedPin.areaLabel) {
+        setCurrentArea(savedPin.areaLabel);
+        lastGeocodedKeyRef.current = geoCacheKey(fix.position.lat, fix.position.lng, 3);
+      } else {
+        reverseGeocodeSafe(fix.position.lat, fix.position.lng, true);
+      }
+      window.setTimeout(() => {
+        cameraApiRef.current?.centerOn(fix.position, 15, true);
+      }, 120);
+    } else if (savedPin) {
+      persistManualPin(null);
+    }
+  }, [reverseGeocodeSafe]);
 
   const speakText = useCallback(
     (text: string, overrideVoice?: GuideVoiceName) => {
@@ -644,14 +697,32 @@ export function TourMapWorkspace({
   const handleMapIdle = useCallback(() => {
     const center = cameraApiRef.current?.getVisualCenter() ?? liveCenterRef.current;
     liveCenterRef.current = center;
-    // Never reverse-geocode or bias search during casual world-view panning (saves Maps quota!)
+    // Never reverse-geocode or bias search during casual world-view panning
     if (!hasActiveLocationRef.current) return;
-    setBiasCenter((prev) =>
-      prev && geoCacheKey(prev.lat, prev.lng, 2) === geoCacheKey(center.lat, center.lng, 2)
-        ? prev
-        : center
-    );
-  }, []);
+    setBiasCenter((prev) => {
+      if (prev && geoCacheKey(prev.lat, prev.lng, 2) === geoCacheKey(center.lat, center.lng, 2)) {
+        return prev;
+      }
+      return center;
+    });
+
+    // Gently keep area label synced if user pans far to explore another neighborhood
+    if (stops.length === 0 && lastGeocodedKeyRef.current) {
+      const [prevLatStr, prevLngStr] = lastGeocodedKeyRef.current.split(',');
+      const prevLat = Number(prevLatStr);
+      const prevLng = Number(prevLngStr);
+      if (
+        Number.isFinite(prevLat) &&
+        Number.isFinite(prevLng) &&
+        haversineDistanceMeters({ lat: prevLat, lng: prevLng }, center) > 1800
+      ) {
+        if (geocodeTimerRef.current) window.clearTimeout(geocodeTimerRef.current);
+        geocodeTimerRef.current = window.setTimeout(() => {
+          reverseGeocodeSafe(center.lat, center.lng);
+        }, 550);
+      }
+    }
+  }, [reverseGeocodeSafe, stops.length]);
 
   const clearWarmupBurst = useCallback(() => {
     if (warmupTimerRef.current) {
@@ -675,13 +746,12 @@ export function TourMapWorkspace({
     if (refineTimerRef.current) window.clearTimeout(refineTimerRef.current);
     isRefiningGpsRef.current = true;
     setIsRefiningGps(true);
-    // Keep warm-up replacement open for 12s so a slow GPS/Wi-Fi lock arriving after a
-    // cold-start ISP estimate (e.g. Chhatarpur) snaps over automatically on the first click.
+    // Keep warm-up replacement open briefly so a sharper GPS/Wi-Fi lock can overtake an ISP estimate
     refineTimerRef.current = window.setTimeout(() => {
       isRefiningGpsRef.current = false;
       setIsRefiningGps(false);
       refineTimerRef.current = null;
-    }, 12_000);
+    }, 4_500);
   }, []);
 
   const clearLocationWatch = useCallback(() => {
@@ -808,7 +878,7 @@ export function TourMapWorkspace({
       };
 
       // During a fresh lock burst, briefly hold stale/cached or moderate ISP cold-start fixes
-      // (e.g. Chhatarpur) for up to 2.2s so a real GPS/Wi-Fi triangulation lock wins on attempt #1.
+      // for up to 1.4s so a real GPS/Wi-Fi triangulation lock wins on attempt #1.
       if (warmupActiveRef.current) {
         warmupSamplesRef.current.push({ ...sample, receivedAtMs: now });
         if (!shouldHoldForWarmup(sample, warmupStartedAtRef.current, now)) {
@@ -817,8 +887,8 @@ export function TourMapWorkspace({
         }
         if (warmupTimerRef.current === null) {
           const remaining = Math.max(
-            450,
-            2200 - (now - warmupStartedAtRef.current)
+            350,
+            1400 - (now - warmupStartedAtRef.current)
           );
           warmupTimerRef.current = window.setTimeout(() => {
             flushWarmupBurst();
@@ -844,7 +914,7 @@ export function TourMapWorkspace({
     [clearWarmupBurst]
   );
 
-  /** Requests fresh high-accuracy GPS first, falling back to network lock only on indoor timeout/unavailable. */
+  /** Requests fresh high-accuracy GPS first (5.5s), falling back rapidly to network lock on indoor timeout. */
   const requestPositionWithFallback = useCallback(
     (
       onSuccess: (pos: GeolocationPosition) => void,
@@ -857,13 +927,13 @@ export function TourMapWorkspace({
             navigator.geolocation.getCurrentPosition(
               onSuccess,
               onFinalError,
-              { enableHighAccuracy: false, timeout: 10000, maximumAge: 0 }
+              { enableHighAccuracy: false, timeout: 7500, maximumAge: 30_000 }
             );
             return;
           }
           onFinalError(err);
         },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        { enableHighAccuracy: true, timeout: 5500, maximumAge: 15_000 }
       );
     },
     []
@@ -1081,6 +1151,45 @@ export function TourMapWorkspace({
     setCandidateSourceMsgId(null);
   }, []);
 
+  const handleInspectCandidateOption = useCallback(
+    (option: LandmarkStop) => {
+      setFollowMode('free');
+      setPreviewPlace(option);
+      setSelectedStop(option);
+      setSelectedMarkerEl(null);
+      setStopStory(
+        option.summary ||
+          option.address ||
+          `Previewing ${option.name}. Tap "Add to main route" to include it or "Go here" to switch.`
+      );
+      setIsLoadingStory(false);
+      cameraApiRef.current?.centerOn(
+        { lat: option.latitude, lng: option.longitude },
+        Math.max(cameraApiRef.current?.getZoom() ?? 15, 15),
+        true
+      );
+    },
+    []
+  );
+
+  const handleAddAllCandidateOptions = useCallback(() => {
+    if (candidateOptions.length === 0) return;
+    const origin = locationFixRef.current?.position;
+    setStops((prev) => {
+      const existing = new Set(prev.map((s) => s.name.trim().toLowerCase()));
+      const additions = candidateOptions.filter(
+        (opt) => !existing.has(opt.name.trim().toLowerCase())
+      );
+      return recalculateStopLegTimes([...prev, ...additions], origin, preferences.pace);
+    });
+    setCandidateOptions([]);
+    setCandidateSourceMsgId(null);
+    setHoveredOptionId(null);
+    setPreviewPlace(null);
+    setSelectedStop(null);
+    setActiveTab('route');
+  }, [candidateOptions, preferences.pace]);
+
   const setManualStartPin = useCallback(
     (lat: number, lng: number, label?: string) => {
       clearLocationWatch();
@@ -1097,7 +1206,12 @@ export function TourMapWorkspace({
       setLocationError(null);
       setMapClickMode('none');
 
-      // Session-only pin — never cached across page reloads
+      // Persist manual start pin across reloads (24h TTL) so ISP fallback never overwrites user's real spot
+      persistManualPin({
+        position: fix.position,
+        areaLabel: label,
+        savedAt: Date.now(),
+      });
       const currentZoom = cameraApiRef.current?.getZoom() ?? 14;
       cameraApiRef.current?.centerOn(fix.position, Math.max(currentZoom, 16), true);
       setBiasCenter(fix.position);
@@ -1107,7 +1221,7 @@ export function TourMapWorkspace({
 
       if (label) {
         setCurrentArea(label);
-        lastGeocodedKeyRef.current = geoCacheKey(fix.position.lat, fix.position.lng, 2);
+        lastGeocodedKeyRef.current = geoCacheKey(fix.position.lat, fix.position.lng, 3);
       } else {
         reverseGeocodeSafe(fix.position.lat, fix.position.lng, true);
       }
@@ -1352,10 +1466,21 @@ export function TourMapWorkspace({
     [createAndPersistReport, routeSummary?.routeMidpoint, stops]
   );
 
+  const handleSelectStopRef = useRef<((stop: LandmarkStop) => Promise<void>) | null>(null);
+
   const handleMapClick = useCallback(
     (ev: MapMouseEvent) => {
       if (mapClickMode === 'none') {
         if (selectedReportId) setSelectedReportId(null);
+        const clickedPlaceId = ev.detail.placeId;
+        if (clickedPlaceId) {
+          ev.stop?.();
+          void fetchPlaceDetailsById(clickedPlaceId).then((place) => {
+            if (place) {
+              void handleSelectStopRef.current?.(place);
+            }
+          });
+        }
         return;
       }
       const latLng = ev.detail.latLng;
@@ -1377,8 +1502,8 @@ export function TourMapWorkspace({
       navigator.permissions
         .query({ name: 'geolocation' as PermissionName })
         .then((status) => {
-          if (active && status.state === 'granted') {
-            startLiveLocation(true, { releaseManualPin: true });
+          if (active && status.state === 'granted' && locationFixRef.current?.source !== 'manual') {
+            startLiveLocation(true, { releaseManualPin: false });
           }
         })
         .catch(() => {
@@ -1474,6 +1599,78 @@ export function TourMapWorkspace({
       const feedback = detectNaturalRouteFeedback(queryText);
       let appliedActionNote: string | undefined;
 
+      // Handle explicit "add all of these" / "save all options" for visible candidate choices
+      const wantsAllOptions =
+        candidateOptions.length > 0 &&
+        /\b(all of (?:this|these|them)|add all|keep all|select all)\b/i.test(queryText);
+      const wantsSaveTomorrow =
+        /\b(for tomorrow|visit (?:it |this |that )?(?:tomorrow|later)|save (?:this|these|that|my)(?: route| tour| plan)?)\b/i.test(
+          queryText
+        );
+
+      let workingStops = stops;
+      if (wantsAllOptions) {
+        const existing = new Set(stops.map((s) => s.name.trim().toLowerCase()));
+        const additions = candidateOptions.filter(
+          (opt) => !existing.has(opt.name.trim().toLowerCase())
+        );
+        const merged = recalculateStopLegTimes(
+          [...stops, ...additions],
+          locationFixRef.current?.position,
+          preferences.pace
+        );
+        workingStops = merged;
+        setStops(merged);
+        setCandidateOptions([]);
+        setCandidateSourceMsgId(null);
+        setHoveredOptionId(null);
+        appliedActionNote = `Added all ${merged.length} stops to your main route.`;
+      }
+
+      if (wantsSaveTomorrow && workingStops.length > 0) {
+        const label =
+          /\btomorrow\b/i.test(queryText)
+            ? `Tomorrow — ${tourTheme || workingStops[0].name}`
+            : tourTheme || `${currentArea || 'Saved'} Walk`;
+        const plan = createSavedTourPlan({
+          title: label,
+          areaLabel: currentArea,
+          center: cameraApiRef.current?.getVisualCenter() ?? liveCenterRef.current,
+          stops: workingStops,
+          routeSummary,
+          tourTheme: label,
+          routeProfile,
+          isRoundTrip,
+          language,
+        });
+        setSavedTours((prev) => [plan, ...prev.filter((t) => t.title !== plan.title)]);
+        setJustSavedLabel(plan.title);
+        if (savedNoticeTimerRef.current) window.clearTimeout(savedNoticeTimerRef.current);
+        savedNoticeTimerRef.current = window.setTimeout(() => setJustSavedLabel(null), 5000);
+        appliedActionNote = appliedActionNote
+          ? `${appliedActionNote} Saved "${plan.title}" in Saved Walks.`
+          : `Saved "${plan.title}" to Saved Walks.`;
+
+        // If the user ONLY asked to add/save for tomorrow (no follow-up query "for today ..."), finish cleanly!
+        if (!/\bfor today\b/i.test(queryText) && !/\b(show me|find|nearest|restaurant|cafe|pharmacy|hotel|park|temple)\b/i.test(queryText)) {
+          const reply = `Saved "${plan.title}" (${workingStops.map((s) => s.name).join(' → ')}) in Saved Walks. Tap the bookmark icon anytime to reload it and continue chatting.`;
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `a-${Date.now()}`,
+              role: 'assistant',
+              text: reply,
+              timestamp: Date.now(),
+              stopsCount: workingStops.length,
+              routeActionApplied: appliedActionNote,
+            },
+          ]);
+          speakText(reply);
+          setIsBusy(false);
+          return;
+        }
+      }
+
       if (feedback.routeAction === 'optimize_order' && stops.length >= 2) {
         handleOptimizeOrder();
         appliedActionNote = 'Optimized stop sequence with 2-opt quiet-aware ordering.';
@@ -1558,7 +1755,11 @@ export function TourMapWorkspace({
         /\b(near me|nearby|around me|around here|close to me|closest|nearest|nearnest|nerest|from here|from my location|walk from here)\b/i.test(
           queryText
         );
-      const activeCenter = asksNearMe && activeUserPos ? activeUserPos : visualCenter;
+      const userPannedFar =
+        Boolean(activeUserPos) &&
+        haversineDistanceMeters(activeUserPos!, visualCenter) > 2500;
+      const activeCenter =
+        activeUserPos && (asksNearMe || !userPannedFar) ? activeUserPos : visualCenter;
       const nearbyReportsPayload = reports
         .filter((r) => isReportActive(r))
         .slice(0, 20)
@@ -1583,7 +1784,8 @@ export function TourMapWorkspace({
           routeProfile: effectiveProfile,
           isFirstRequest,
           preferredProvider: preferredAiProvider,
-          activeStopNames: stops.map((s) => s.name),
+          groqApiKey: groqApiKey || undefined,
+          activeStopNames: workingStops.map((s) => s.name),
           nearbyReports: nearbyReportsPayload,
           preferences: {
             likes: preferences.likes,
@@ -1608,6 +1810,33 @@ export function TourMapWorkspace({
           setSelectedAlternativeId(null);
         }
 
+        // Apply distraction-free screen / UI directives when requested by user
+        if (res.uiDirectives) {
+          if (typeof res.uiDirectives.showZones === 'boolean') {
+            setShowReportsOnMap(res.uiDirectives.showZones);
+          }
+          if (res.uiDirectives.clearOptions) {
+            setCandidateOptions([]);
+            setCandidateSourceMsgId(null);
+            setHoveredOptionId(null);
+          }
+          if (res.uiDirectives.focusMode) {
+            setSelectedStop(null);
+            setSelectedMarkerEl(null);
+            setSelectedReportId(null);
+            setPreviewPlace(null);
+            setShowNearbyPins(false);
+            if (typeof window !== 'undefined' && window.innerWidth < 768) {
+              setMobileSheetSnap('peek');
+            } else {
+              setIsDesktopSidebarCollapsed(true);
+            }
+          }
+          if (res.uiDirectives.openTab) {
+            setActiveTab(res.uiDirectives.openTab);
+          }
+        }
+
         const assistantMsgId = `a-${Date.now()}`;
         const responseMode =
           res.resultMode ?? (res.locations.length === 1 ? 'single' : 'tour');
@@ -1621,6 +1850,7 @@ export function TourMapWorkspace({
           setHoveredOptionId(null);
           setSelectedStop(null);
           setSelectedMarkerEl(null);
+          setPreviewPlace(null);
           setStopStory(null);
           setRouteSummary(null);
           setTourTheme(undefined);
@@ -1653,6 +1883,63 @@ export function TourMapWorkspace({
           });
           setSelectedAlternativeId(null);
           appliedActionNote = `Swapped ${res.replaceTargetName || 'stop'} for ${replacement.name}.`;
+        } else if (
+          res.routeMutation === 'append_stops' &&
+          res.locations.length > 0 &&
+          stops.length > 0
+        ) {
+          setIsFirstRequest(false);
+          const existingKeys = new Set(stops.map((s) => s.name.toLowerCase()));
+          const additions = res.locations.filter((s) => !existingKeys.has(s.name.toLowerCase()));
+          const merged = recalculateStopLegTimes(
+            [...stops, ...additions],
+            activeUserPos,
+            preferences.pace
+          );
+          setCandidateOptions([]);
+          setCandidateSourceMsgId(null);
+          setStops(merged);
+          setSelectedAlternativeId(null);
+          if (additions.length > 0) {
+            appliedActionNote = `Added ${additions.map((a) => a.name).join(', ')} to your main route.`;
+          }
+          const pts = merged.map((o) => ({ lat: o.latitude, lng: o.longitude }));
+          if (activeUserPos && shouldIncludeOriginInRoute(activeUserPos, merged)) {
+            pts.push(activeUserPos);
+          }
+          cameraApiRef.current?.fitPoints(pts);
+        } else if (
+          (res.routeMutation === 'keep_and_update' || res.routeMutation === 'remove_stops') &&
+          stops.length > 0
+        ) {
+          setIsFirstRequest(false);
+          const keepSet = new Set((res.keepStopNames ?? []).map((n) => n.toLowerCase()));
+          const removeSet = new Set((res.removeStopNames ?? []).map((n) => n.toLowerCase()));
+          let kept = stops.filter((s) => {
+            const lower = s.name.toLowerCase();
+            if (removeSet.size > 0 && removeSet.has(lower)) return false;
+            if (res.routeMutation === 'keep_and_update' && keepSet.size > 0) {
+              return Array.from(keepSet).some((k) => lower.includes(k) || k.includes(lower));
+            }
+            return true;
+          });
+          if (res.locations.length > 0) {
+            const keptNames = new Set(kept.map((k) => k.name.toLowerCase()));
+            const extra = res.locations.filter((s) => !keptNames.has(s.name.toLowerCase()));
+            kept = [...kept, ...extra];
+          }
+          const nextStops = recalculateStopLegTimes(kept, activeUserPos, preferences.pace);
+          setStops(nextStops);
+          setSelectedAlternativeId(null);
+          if (nextStops.length === 0) {
+            setRouteSummary(null);
+          }
+          appliedActionNote =
+            nextStops.length > 0
+              ? `Updated main route (${nextStops.length} ${nextStops.length === 1 ? 'stop' : 'stops'}).`
+              : 'Cleared stops from your route.';
+        } else if (res.routeMutation === 'modify_only') {
+          setIsFirstRequest(false);
         } else {
           setIsFirstRequest(false);
           const keepExistingStopsForQuietReroute =
@@ -1662,6 +1949,7 @@ export function TourMapWorkspace({
 
           if (res.locations.length > 0 && !keepExistingStopsForQuietReroute) {
             autoNarratedStopIdsRef.current.clear();
+            setPreviewPlace(null);
             const firstStop = res.locations[0];
             const firstStopPt = { lat: firstStop.latitude, lng: firstStop.longitude };
             setHasActiveLocation(true);
@@ -1670,24 +1958,32 @@ export function TourMapWorkspace({
               const derivedArea = extractAreaLabelFromAddress(firstStop.address);
               if (derivedArea) {
                 setCurrentArea(derivedArea);
-                lastGeocodedKeyRef.current = geoCacheKey(firstStopPt.lat, firstStopPt.lng, 2);
+                lastGeocodedKeyRef.current = geoCacheKey(firstStopPt.lat, firstStopPt.lng, 3);
               } else if (!currentArea) {
                 reverseGeocodeSafe(firstStopPt.lat, firstStopPt.lng, true);
               }
             }
-            if (responseMode === 'choose_one' && res.locations.length > 1) {
+            if (
+              responseMode === 'choose_one' &&
+              (res.locations.length > 1 || (res.locations.length > 0 && workingStops.length > 0))
+            ) {
               setCandidateOptions(res.locations);
               setCandidateSourceMsgId(assistantMsgId);
               setHoveredOptionId(null);
-              setStops([]);
-              setIsWalkMode(false);
+              // Keep existing route stops visible if user asked for "another" option alongside their current pin!
+              if (workingStops.length === 0) {
+                setStops([]);
+                setIsWalkMode(false);
+                setRouteSummary(null);
+                setTourTheme(undefined);
+              }
               setSelectedStop(null);
               setSelectedMarkerEl(null);
               setStopStory(null);
-              setRouteSummary(null);
-              setSelectedAlternativeId(null);
-              setTourTheme(undefined);
-              const pts = res.locations.map((o) => ({ lat: o.latitude, lng: o.longitude }));
+              const pts = [
+                ...res.locations.map((o) => ({ lat: o.latitude, lng: o.longitude })),
+                ...workingStops.map((s) => ({ lat: s.latitude, lng: s.longitude })),
+              ];
               if (activeUserPos) pts.push(activeUserPos);
               cameraApiRef.current?.fitPoints(pts);
             } else {
@@ -1750,6 +2046,7 @@ export function TourMapWorkspace({
               ? res.alternativeOptions
               : undefined,
           routeActionApplied: appliedActionNote,
+          providerNotice: res.providerNotice,
         };
         setMessages((prev) => [...prev, assistantMsg]);
         speakText(res.speech);
@@ -1785,6 +2082,7 @@ export function TourMapWorkspace({
     [
       createAndPersistReport,
       currentArea,
+      groqApiKey,
       handleOptimizeOrder,
       handleReverseOrder,
       isFirstRequest,
@@ -1822,6 +2120,9 @@ export function TourMapWorkspace({
       const seq = ++storySeqRef.current;
       const resolvedMarker = markerEl ?? stopMarkersRef.current[stop.id] ?? null;
       setSelectedStop(stop);
+      setPreviewPlace((prev) =>
+        stops.some((s) => s.id === stop.id) ? null : prev?.id === stop.id ? prev : stop
+      );
       setSelectedMarkerEl(resolvedMarker);
       setSelectedReportId(null);
       setMobileSheetSnap('peek');
@@ -1845,6 +2146,7 @@ export function TourMapWorkspace({
           longitude: stop.longitude,
           isFirstRequest: false,
           preferredProvider: preferredAiProvider,
+          groqApiKey: groqApiKey || undefined,
           mode: 'story',
           targetStopName: stop.name,
           stopContext:
@@ -1870,8 +2172,12 @@ export function TourMapWorkspace({
         }
       }
     },
-    [currentArea, preferences.preferredLanguage, preferredAiProvider, sessionId, speakText]
+    [currentArea, groqApiKey, preferences.preferredLanguage, preferredAiProvider, sessionId, speakText]
   );
+
+  useEffect(() => {
+    handleSelectStopRef.current = handleSelectStop;
+  }, [handleSelectStop]);
 
   const handleRemoveStop = useCallback(
     (stopId: string) => {
@@ -1984,6 +2290,7 @@ export function TourMapWorkspace({
     setHoveredOptionId(null);
     setSelectedStop(null);
     setSelectedMarkerEl(null);
+    setPreviewPlace(null);
     setStopStory(null);
     setIsLoadingStory(false);
     setMessages([]);
@@ -2009,14 +2316,183 @@ export function TourMapWorkspace({
     }
   }, [sessionId]);
 
-  const handleJumpToPlace = useCallback((lat: number, lng: number, label: string) => {
-    setFollowMode('free');
-    setHasActiveLocation(true);
-    cameraApiRef.current?.centerOn({ lat, lng }, 14, true);
-    setBiasCenter({ lat, lng });
-    setCurrentArea(label);
-    lastGeocodedKeyRef.current = geoCacheKey(lat, lng, 2);
-  }, []);
+  const handleJumpToPlace = useCallback(
+    (lat: number, lng: number, label: string, address?: string) => {
+      const origin = locationFixRef.current?.position;
+      const distFromOrigin = origin
+        ? haversineDistanceMeters(origin, { lat, lng })
+        : Infinity;
+      const isReachableWalk = distFromOrigin <= 40_000;
+
+      setFollowMode('free');
+      setHasActiveLocation(true);
+      setBiasCenter({ lat, lng });
+      setCurrentArea(label);
+      lastGeocodedKeyRef.current = geoCacheKey(lat, lng, 3);
+      const targetStop: LandmarkStop = {
+        id: sanitizeSlugId(label, lat, lng),
+        name: label,
+        latitude: lat,
+        longitude: lng,
+        address,
+      };
+
+      // If no active tour yet and place is within 40 km (or no origin set yet), route straight there automatically!
+      if (stops.length === 0 && (isReachableWalk || !origin)) {
+        const routedStop = origin
+          ? recalculateStopLegTimes([targetStop], origin, preferences.pace)[0]
+          : targetStop;
+        setPreviewPlace(null);
+        setCandidateOptions([]);
+        setCandidateSourceMsgId(null);
+        setStops([routedStop]);
+        setIsRoundTrip(false);
+        setTourTheme(label);
+        setSelectedAlternativeId(null);
+        setSelectedStop(routedStop);
+        setSelectedMarkerEl(null);
+        if (origin && isReachableWalk) {
+          cameraApiRef.current?.fitPoints([origin, { lat, lng }]);
+        } else {
+          cameraApiRef.current?.centerOn({ lat, lng }, 15, true);
+        }
+        setStopStory(address || `Routed to ${label}. Tap "Hear Story" or open the Route tab for steps.`);
+        setIsLoadingStory(false);
+        return;
+      }
+
+      cameraApiRef.current?.centerOn({ lat, lng }, 15, true);
+      setPreviewPlace(targetStop);
+      setSelectedStop(targetStop);
+      setSelectedMarkerEl(null);
+      setStopStory(
+        address ||
+          (stops.length > 0
+            ? `Tap "Add to main route" to include ${label}, or "Go here" to walk directly.`
+            : `${label} is ${Math.round(distFromOrigin / 1000).toLocaleString()} km away — jump here to explore local places.`)
+      );
+      setIsLoadingStory(false);
+    },
+    [preferences.pace, stops.length]
+  );
+
+  const handleAddPlaceToMainRoute = useCallback(
+    (place: LandmarkStop) => {
+      const origin = locationFixRef.current?.position;
+      // Remove only the added place from candidateOptions so tourists can keep adding others cleanly
+      setCandidateOptions((prev) => {
+        const remaining = prev.filter(
+          (o) =>
+            o.id !== place.id &&
+            o.name.trim().toLowerCase() !== place.name.trim().toLowerCase()
+        );
+        if (remaining.length === 0) {
+          setCandidateSourceMsgId(null);
+        }
+        return remaining;
+      });
+      setHoveredOptionId(null);
+      setPreviewPlace(null);
+      setHasActiveLocation(true);
+      setBiasCenter({ lat: place.latitude, lng: place.longitude });
+      setStops((prev) => {
+        if (
+          prev.some(
+            (s) =>
+              s.id === place.id ||
+              s.name.trim().toLowerCase() === place.name.trim().toLowerCase()
+          )
+        ) {
+          return prev;
+        }
+        return recalculateStopLegTimes([...prev, place], origin, preferences.pace);
+      });
+      setSelectedAlternativeId(null);
+      setSelectedStop(null);
+      setSelectedMarkerEl(null);
+      if (candidateOptions.length <= 1) {
+        setActiveTab('route');
+      }
+      if (typeof window !== 'undefined' && window.innerWidth < 768) {
+        setMobileSheetSnap('half');
+      }
+    },
+    [candidateOptions.length, preferences.pace]
+  );
+
+  const handleSetPlaceAsDestination = useCallback(
+    (place: LandmarkStop) => {
+      const origin = locationFixRef.current?.position;
+      const focused = origin
+        ? recalculateStopLegTimes([place], origin, preferences.pace)[0]
+        : place;
+      setCandidateOptions([]);
+      setCandidateSourceMsgId(null);
+      setHoveredOptionId(null);
+      setPreviewPlace(null);
+      setStops([focused]);
+      setIsRoundTrip(false);
+      setTourTheme(focused.name);
+      setSelectedAlternativeId(null);
+      setSelectedStop(null);
+      setSelectedMarkerEl(null);
+      const pt = { lat: focused.latitude, lng: focused.longitude };
+      if (origin && shouldIncludeOriginInRoute(origin, [focused], 40_000)) {
+        cameraApiRef.current?.fitPoints([origin, pt]);
+      } else {
+        cameraApiRef.current?.centerOn(pt, 16, true);
+      }
+    },
+    [preferences.pace]
+  );
+
+  // Fetch free Nearby Places when user opens Nearby tab or enables Nearby Pins
+  const nearbyTargetCenter = biasCenter ?? userLocation;
+  const shouldLoadNearby =
+    hasActiveLocation &&
+    Boolean(nearbyTargetCenter) &&
+    (activeTab === 'nearby' || (showNearbyPins && !preferences.cleanMapMode));
+
+  useEffect(() => {
+    if (!shouldLoadNearby || !nearbyTargetCenter) return;
+    if (
+      nearbyFetchedCenter &&
+      nearbyRefreshNonce === 0 &&
+      haversineDistanceMeters(nearbyFetchedCenter, nearbyTargetCenter) < 650 &&
+      nearbyPlaces.length > 0
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsLoadingNearby(true);
+    void fetchNearbyPlaces({
+      lat: nearbyTargetCenter.lat,
+      lng: nearbyTargetCenter.lng,
+      category: nearbyCategory,
+      radius: 3000,
+      signal: controller.signal,
+    })
+      .then((items) => {
+        if (controller.signal.aborted) return;
+        setNearbyPlaces(items);
+        setNearbyFetchedCenter(nearbyTargetCenter);
+        setIsLoadingNearby(false);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setIsLoadingNearby(false);
+      });
+
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    shouldLoadNearby,
+    nearbyCategory,
+    nearbyRefreshNonce,
+    nearbyTargetCenter?.lat,
+    nearbyTargetCenter?.lng,
+  ]);
 
   const handleSaveCurrentTour = useCallback(
     (title: string) => {
@@ -2042,38 +2518,56 @@ export function TourMapWorkspace({
     [currentArea, isRoundTrip, language, routeProfile, routeSummary, stops, tourTheme]
   );
 
-  const handleLoadTour = useCallback((tour: SavedTourPlan) => {
-    storySeqRef.current += 1;
-    stopActiveSpeech();
-    setFollowMode('free');
-    setCandidateOptions([]);
-    setCandidateSourceMsgId(null);
-    setHoveredOptionId(null);
-    setStops(tour.stops);
-    setSelectedStop(null);
-    setSelectedMarkerEl(null);
-    setStopStory(null);
-    setIsLoadingStory(false);
-    setSelectedAlternativeId(null);
-    setTourTheme(tour.tourTheme || tour.title);
-    setCurrentArea(tour.areaLabel);
-    setHasActiveLocation(true);
-    setBiasCenter(tour.center);
-    setLanguage(tour.language || 'English');
-    setRouteProfile(tour.routeProfile ?? 'balanced');
-    setIsRoundTrip(Boolean(tour.isRoundTrip));
-    const willAutoRoute =
-      tour.stops.length >= 2 ||
-      (tour.stops.length === 1 &&
-        shouldIncludeOriginInRoute(locationFixRef.current?.position, tour.stops));
-    if (!willAutoRoute) {
-      cameraApiRef.current?.centerOn(tour.center, 15, true);
-    }
-    setSubView('main');
-    setActiveTab('route');
-    setMobileSheetSnap('half');
-    setFitTrigger((n) => n + 1);
-  }, []);
+  const handleLoadTour = useCallback(
+    (tour: SavedTourPlan, openTab: 'route' | 'chat' = 'chat') => {
+      storySeqRef.current += 1;
+      stopActiveSpeech();
+      setFollowMode('free');
+      setCandidateOptions([]);
+      setCandidateSourceMsgId(null);
+      setHoveredOptionId(null);
+      setStops(tour.stops);
+      setSelectedStop(null);
+      setSelectedMarkerEl(null);
+      setPreviewPlace(null);
+      setStopStory(null);
+      setIsLoadingStory(false);
+      setSelectedAlternativeId(null);
+      setTourTheme(tour.tourTheme || tour.title);
+      setCurrentArea(tour.areaLabel);
+      setHasActiveLocation(true);
+      setBiasCenter(tour.center);
+      setLanguage(tour.language || 'English');
+      setRouteProfile(tour.routeProfile ?? 'balanced');
+      setIsRoundTrip(Boolean(tour.isRoundTrip));
+      const willAutoRoute =
+        tour.stops.length >= 2 ||
+        (tour.stops.length === 1 &&
+          shouldIncludeOriginInRoute(locationFixRef.current?.position, tour.stops, 40_000));
+      if (!willAutoRoute) {
+        cameraApiRef.current?.centerOn(tour.center, 15, true);
+      }
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-load-${Date.now()}`,
+          role: 'assistant',
+          text: `Loaded "${tour.title}" (${tour.stops.map((s) => s.name).join(' → ')}). Continue asking to add stops, swap a place, or tap Start Walk.`,
+          timestamp: Date.now(),
+          stopsCount: tour.stops.length,
+          intent: 'recommendations',
+          resultMode: tour.stops.length === 1 ? 'single' : 'tour',
+        },
+      ]);
+      setFollowUpSuggestions(['Add a cafe on the way', 'Optimize stop order', 'Make route quiet']);
+      setIsFirstRequest(false);
+      setSubView('main');
+      setActiveTab(openTab);
+      setMobileSheetSnap('half');
+      setFitTrigger((n) => n + 1);
+    },
+    []
+  );
 
   const handleToggleFavoriteTour = useCallback((tourId: string) => {
     setSavedTours((prev) =>
@@ -2283,26 +2777,53 @@ export function TourMapWorkspace({
     }
   }, [handleRecenterUser, refreshLiveGps, startLiveLocation, visibleBounds]);
 
-  return (
-    <APIProvider apiKey={mapsApiKey} libraries={['places', 'routes', 'marker']}>
-      <div className="relative w-full h-full overflow-hidden bg-slate-100">
-        {/* Floating Map Search Bar */}
-        <div className="absolute top-3 left-3 right-3 md:left-[416px] md:right-auto md:top-4 md:w-[368px] z-40 flex items-center gap-2">
-          <PlaceSearchBar
-            currentArea={currentArea}
-            biasCenter={userLocation ?? (hasActiveLocation ? biasCenter : null)}
-            onSelectLocation={(lat, lng, label) => handleJumpToPlace(lat, lng, label)}
-            onSetStartLocation={(lat, lng, label) => setManualStartPin(lat, lng, label)}
-            onAddStopLocation={(lat, lng, label, address) => {
-              handleAddStopAt(lat, lng, label, address);
-              setSubView('main');
-              setActiveTab('route');
-              if (typeof window !== 'undefined' && window.innerWidth < 768) {
-                setMobileSheetSnap('half');
-              }
-            }}
-          />
-        </div>
+  const useGoogleMap = Boolean(mapsApiKey);
+  const canSearchMovedArea =
+    Boolean(nearbyFetchedCenter && biasCenter) &&
+    haversineDistanceMeters(nearbyFetchedCenter!, biasCenter!) >= 650;
+  const shouldShowNearbyPinsOnMap =
+    showNearbyPins &&
+    !preferences.cleanMapMode &&
+    candidateOptions.length === 0 &&
+    (activeTab === 'nearby' || stops.length === 0);
+
+  const mapWorkspaceBody = (
+    <div className="relative w-full h-full overflow-hidden bg-slate-100">
+      {/* Floating Map Search Bar + Optional Reopen Companion Button */}
+      <div
+        className={`absolute top-3 left-3 right-3 ${
+          isDesktopSidebarCollapsed ? 'md:left-4' : 'md:left-[416px]'
+        } md:right-auto md:top-4 md:w-[390px] z-40 flex items-center gap-2 transition-all`}
+      >
+        {isDesktopSidebarCollapsed && (
+          <button
+            type="button"
+            onClick={() => setIsDesktopSidebarCollapsed(false)}
+            aria-label="Open Wayfarer companion panel"
+            className="hidden md:inline-flex h-11 px-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold items-center gap-1.5 shadow-md shrink-0 whitespace-nowrap"
+          >
+            <MessageSquare className="w-4 h-4 text-teal-300" aria-hidden="true" />
+            Wayfarer
+          </button>
+        )}
+        <PlaceSearchBar
+          currentArea={currentArea}
+          biasCenter={userLocation ?? (hasActiveLocation ? biasCenter : null)}
+          googleMapsEnabled={useGoogleMap}
+          onSelectLocation={(lat, lng, label, address) =>
+            handleJumpToPlace(lat, lng, label, address)
+          }
+          onSetStartLocation={(lat, lng, label) => setManualStartPin(lat, lng, label)}
+          onAddStopLocation={(lat, lng, label, address) => {
+            handleAddStopAt(lat, lng, label, address);
+            setSubView('main');
+            setActiveTab('route');
+            if (typeof window !== 'undefined' && window.innerWidth < 768) {
+              setMobileSheetSnap('half');
+            }
+          }}
+        />
+      </div>
 
         {/* Interactive Map Click Mode Banner */}
         {bannerConfig && (
@@ -2404,254 +2925,368 @@ export function TourMapWorkspace({
             </div>
           )}
 
-        {/* Full-Viewport Uncontrolled Google Map */}
+        {/* Full-Viewport Map (Google Maps when configured, or 100% Free Leaflet + OpenStreetMap) */}
         <main className={`w-full h-full ${mapClickMode !== 'none' ? 'cursor-crosshair' : ''}`}>
-          <GoogleMapView
-            mapId="DEMO_MAP_ID"
-            defaultCenter={initialCenterRef.current}
-            defaultZoom={initialZoomRef.current}
-            onIdle={handleMapIdle}
-            onClick={handleMapClick}
-            gestureHandling="greedy"
-            disableDefaultUI
-            clickableIcons={false}
-            internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-            style={{ width: '100%', height: '100%' }}
-          >
-            <MapCameraController
+          {useGoogleMap ? (
+            <GoogleMapView
+              mapId="DEMO_MAP_ID"
+              defaultCenter={initialCenterRef.current}
+              defaultZoom={initialZoomRef.current}
+              onIdle={handleMapIdle}
+              onClick={handleMapClick}
+              gestureHandling="greedy"
+              disableDefaultUI
+              clickableIcons={true}
+              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+              style={{ width: '100%', height: '100%' }}
+            >
+              <MapCameraController
+                apiRef={cameraApiRef}
+                liveCenterRef={liveCenterRef}
+                mobileSheetSnapRef={mobileSheetSnapRef}
+                onUserDragStart={() => {
+                  if (followModeRef.current === 'follow') {
+                    setFollowMode('free');
+                  }
+                }}
+                onViewportChange={(bounds, visualCenter) => {
+                  setVisibleBounds(bounds);
+                  setViewportVisualCenter(visualCenter);
+                }}
+              />
+
+              {/* Flagged Street Condition Zones */}
+              <PathReportsLayer
+                reports={reports}
+                visible={showReportsOnMap}
+                selectedReportId={selectedReportId}
+                onSelectReport={handleSelectReportMarker}
+              />
+
+              {/* Compact On-Map InfoWindow when tapping a flagged zone */}
+              {selectedReport && (
+                <InfoWindow
+                  position={{ lat: selectedReport.latitude, lng: selectedReport.longitude }}
+                  pixelOffset={[0, -18]}
+                  onCloseClick={() => setSelectedReportId(null)}
+                >
+                  <div
+                    data-testid="report-map-popover"
+                    className="p-1 min-w-[190px] max-w-[230px] space-y-2 text-xs text-slate-800"
+                  >
+                    <div>
+                      <div className="font-display font-bold text-slate-900">
+                        {PATH_REPORT_CATEGORIES[selectedReport.category].label}
+                      </div>
+                      <div className="text-[11px] font-mono-nums text-slate-500">
+                        {formatReportAge(selectedReport.updatedAt)} ·{' '}
+                        {computeReportConfidence(selectedReport)}% conf.
+                      </div>
+                      {selectedReport.note && (
+                        <p className="mt-1 text-[11px] text-slate-600 leading-snug">
+                          {selectedReport.note}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 pt-1 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => handleVerifyReport(selectedReport.id, 'confirm')}
+                        className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-teal-50 hover:text-teal-800 text-[11px] font-medium inline-flex items-center gap-1"
+                      >
+                        <ThumbsUp className="w-3 h-3" aria-hidden="true" />
+                        {selectedReport.confirmations}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleVerifyReport(selectedReport.id, 'cleared');
+                          setSelectedReportId(null);
+                        }}
+                        className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-emerald-50 hover:text-emerald-800 text-[11px] font-medium inline-flex items-center gap-1"
+                      >
+                        <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                        Cleared
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteReport(selectedReport.id)}
+                        aria-label="Remove street note"
+                        className="h-7 w-7 ml-auto rounded-lg text-slate-400 hover:text-rose-700 hover:bg-rose-50 inline-flex items-center justify-center"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                </InfoWindow>
+              )}
+
+              {/* Preview Marker inside Google Maps view */}
+              {previewPlace && !stops.some((s) => s.id === previewPlace.id) && (
+                <AdvancedMarkerWithRef
+                  key={`preview-${previewPlace.id}`}
+                  stopId={`preview-${previewPlace.id}`}
+                  onRegisterMarker={handleRegisterMarker}
+                  position={{ lat: previewPlace.latitude, lng: previewPlace.longitude }}
+                  zIndex={Z_INDEX_SELECTED}
+                  title={previewPlace.name}
+                  collisionBehavior={CollisionBehavior.REQUIRED}
+                  onMarkerClick={(marker) => void handleSelectStop(previewPlace, marker)}
+                >
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border-2 border-white bg-slate-900 text-white shadow-md text-[11px] font-semibold max-w-[170px] cursor-pointer">
+                    <span className="w-4 h-4 rounded-full bg-teal-400 text-slate-950 flex items-center justify-center font-bold shrink-0">
+                      ★
+                    </span>
+                    <span className="truncate">{previewPlace.name}</span>
+                  </div>
+                </AdvancedMarkerWithRef>
+              )}
+
+              {/* Nearby Exploration Pins */}
+              {shouldShowNearbyPinsOnMap &&
+                nearbyPlaces.slice(0, 16).map((place) => {
+                  if (stops.some((s) => s.name.toLowerCase() === place.name.toLowerCase())) {
+                    return null;
+                  }
+                  const isSelected = selectedStop?.id === place.id;
+                  return (
+                    <AdvancedMarkerWithRef
+                      key={`nearby-${place.id}`}
+                      stopId={`nearby-${place.id}`}
+                      onRegisterMarker={handleRegisterMarker}
+                      position={{ lat: place.latitude, lng: place.longitude }}
+                      zIndex={isSelected ? Z_INDEX_SELECTED : 240}
+                      title={`${place.name} (click to view or add to route)`}
+                      collisionBehavior={CollisionBehavior.OPTIONAL_AND_HIDES_LOWER_PRIORITY}
+                      onMarkerClick={(marker) => void handleSelectStop(place, marker)}
+                    >
+                      <div
+                        className={`w-7 h-7 rounded-full border-2 shadow-md flex items-center justify-center text-xs font-bold cursor-pointer transition-transform ${
+                          isSelected
+                            ? 'bg-teal-700 border-white text-white scale-110'
+                            : 'bg-white border-teal-700 text-teal-700 hover:scale-110'
+                        }`}
+                      >
+                        +
+                      </div>
+                    </AdvancedMarkerWithRef>
+                  );
+                })}
+
+              {/* Unrouted Pickable Candidate Markers */}
+              {candidateOptions.map((opt, idx) => {
+                const letter = String.fromCharCode(65 + idx);
+                const isHovered = hoveredOptionId === opt.id;
+                return (
+                  <AdvancedMarkerWithRef
+                    key={`opt-${opt.id}`}
+                    stopId={`opt-${opt.id}`}
+                    onRegisterMarker={handleRegisterMarker}
+                    position={{ lat: opt.latitude, lng: opt.longitude }}
+                    zIndex={isHovered ? Z_INDEX_SELECTED : 500 + idx}
+                    title={`Select ${opt.name}`}
+                    collisionBehavior={CollisionBehavior.REQUIRED}
+                    onMarkerClick={() => handleInspectCandidateOption(opt)}
+                    onMouseEnter={() => setHoveredOptionId(opt.id)}
+                    onMouseLeave={() => setHoveredOptionId(null)}
+                  >
+                    <div
+                      data-testid={`candidate-marker-${idx}`}
+                      className={`flex items-center gap-1.5 pl-1.5 pr-2.5 py-1 rounded-full border-2 shadow-md transition-all cursor-pointer select-none ${
+                        isHovered
+                          ? 'bg-teal-700 border-white text-white scale-110'
+                          : 'bg-white border-slate-800 text-slate-900 hover:border-teal-700 hover:scale-105'
+                      }`}
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-full text-[11px] font-mono-nums font-bold flex items-center justify-center shrink-0 ${
+                          isHovered ? 'bg-white text-teal-800' : 'bg-slate-900 text-white'
+                        }`}
+                      >
+                        {letter}
+                      </span>
+                      <span className="text-[11px] font-semibold max-w-[120px] truncate">
+                        {opt.name}
+                      </span>
+                    </div>
+                  </AdvancedMarkerWithRef>
+                );
+              })}
+
+              {/* Landmark Route Stop Markers */}
+              {sortedStops.map(({ stop, originalIndex }, depthIdx) => {
+                const isSelected = selectedStop?.id === stop.id;
+                const isHovered = hoveredStopId === stop.id;
+                const isSingleGoal = stops.length === 1;
+                const zIndex = isSelected
+                  ? Z_INDEX_SELECTED
+                  : isHovered
+                    ? Z_INDEX_HOVER
+                    : depthIdx + 100;
+
+                return (
+                  <AdvancedMarkerWithRef
+                    key={stop.id}
+                    stopId={stop.id}
+                    onRegisterMarker={handleRegisterMarker}
+                    position={{ lat: stop.latitude, lng: stop.longitude }}
+                    zIndex={zIndex}
+                    title={stop.name}
+                    collisionBehavior={CollisionBehavior.OPTIONAL_AND_HIDES_LOWER_PRIORITY}
+                    onMarkerClick={(marker) => void handleSelectStop(stop, marker)}
+                    onMouseEnter={() => setHoveredStopId(stop.id)}
+                    onMouseLeave={() => setHoveredStopId(null)}
+                  >
+                    <div
+                      data-testid={isSingleGoal ? 'single-goal-marker' : `tour-stop-marker-${originalIndex}`}
+                      className={`group flex items-center gap-1.5 ${
+                        isSingleGoal ? 'pl-1.5 pr-2.5 py-1' : 'px-2 py-1'
+                      } rounded-full border-2 shadow-md transition-transform cursor-pointer ${
+                        stop.visited
+                          ? 'bg-slate-100 border-slate-400 text-slate-600 opacity-85'
+                          : isSelected
+                            ? 'bg-teal-700 border-white text-white scale-110'
+                            : 'bg-white border-teal-700 text-slate-900 hover:scale-105'
+                      }`}
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-full text-[11px] font-mono-nums font-bold flex items-center justify-center shrink-0 ${
+                          stop.visited
+                            ? 'bg-slate-400 text-white'
+                            : isSelected
+                              ? 'bg-white text-teal-800'
+                              : 'bg-teal-700 text-white'
+                        }`}
+                      >
+                        {isSingleGoal ? (
+                          <MapPin className="w-3 h-3" aria-hidden="true" />
+                        ) : (
+                          originalIndex + 1
+                        )}
+                      </span>
+                      {stop.photoUrl && !failedPhotoStopIds[stop.id] && (
+                        <img
+                          src={stop.photoUrl}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setFailedPhotoStopIds((prev) =>
+                              prev[stop.id] ? prev : { ...prev, [stop.id]: true }
+                            )
+                          }
+                          className="w-6 h-6 rounded-full object-cover shrink-0"
+                        />
+                      )}
+                      {isSingleGoal && (
+                        <span className="text-[11px] font-semibold max-w-[140px] truncate">
+                          {stop.name}
+                        </span>
+                      )}
+                    </div>
+                  </AdvancedMarkerWithRef>
+                );
+              })}
+
+              {selectedStop && selectedMarkerEl && (
+                <InfoWindow
+                  anchor={selectedMarkerEl}
+                  pixelOffset={[0, -8]}
+                  onCloseClick={() => {
+                    setSelectedStop(null);
+                    setSelectedMarkerEl(null);
+                  }}
+                >
+                  <div className="text-xs font-display font-semibold text-slate-900 px-1">
+                    {selectedStop.name}
+                  </div>
+                </InfoWindow>
+              )}
+
+              {/* Rock-Solid Always-Visible User Location Marker + Accuracy Ring */}
+              <UserLocationLayer
+                fix={locationFix}
+                onClickMarker={handleRecenterUser}
+                onDragManualPin={(nextPos) => setManualStartPin(nextPos.lat, nextPos.lng)}
+              />
+
+              {/* Double-Buffered Silent/Lively Google Routes API Layer */}
+              <RouteLayer
+                stops={stops}
+                originLocation={userLocation}
+                routeProfile={routeProfile}
+                isRoundTrip={isRoundTrip}
+                reports={reports}
+                selectedAlternativeId={selectedAlternativeId}
+                fitTrigger={fitTrigger}
+                retryTrigger={routeRetryTrigger}
+                mobileBottomPaddingPx={mobileBottomPaddingPx}
+                onRouteSummary={handleRouteSummary}
+                onSelectAlternative={(altId) => setSelectedAlternativeId(altId)}
+                onRouteError={setRouteError}
+                onRouteLoading={setIsRouting}
+              />
+            </GoogleMapView>
+          ) : (
+            <FreeMapCanvas
+              initialCenter={initialCenterRef.current}
+              initialZoom={initialZoomRef.current}
               apiRef={cameraApiRef}
               liveCenterRef={liveCenterRef}
               mobileSheetSnapRef={mobileSheetSnapRef}
+              mapClickMode={mapClickMode}
+              locationFix={locationFix}
+              stops={stops}
+              candidateOptions={candidateOptions}
+              nearbyPlaces={nearbyPlaces}
+              showNearbyPins={shouldShowNearbyPinsOnMap}
+              previewPlace={previewPlace}
+              selectedStopId={selectedStop?.id ?? null}
+              hoveredOptionId={hoveredOptionId}
+              reports={reports}
+              showReportsOnMap={showReportsOnMap}
+              selectedReportId={selectedReportId}
+              routeProfile={routeProfile}
+              isRoundTrip={isRoundTrip}
+              selectedAlternativeId={selectedAlternativeId}
+              fitTrigger={fitTrigger}
+              retryTrigger={routeRetryTrigger}
+              mobileBottomPaddingPx={mobileBottomPaddingPx}
               onUserDragStart={() => {
                 if (followModeRef.current === 'follow') {
                   setFollowMode('free');
                 }
               }}
+              onIdle={handleMapIdle}
               onViewportChange={(bounds, visualCenter) => {
                 setVisibleBounds(bounds);
                 setViewportVisualCenter(visualCenter);
               }}
-            />
-
-            {/* Flagged Street Condition Zones */}
-            <PathReportsLayer
-              reports={reports}
-              visible={showReportsOnMap}
-              selectedReportId={selectedReportId}
-              onSelectReport={handleSelectReportMarker}
-            />
-
-            {/* Compact On-Map InfoWindow when tapping a flagged zone (replaces heavy Reports tab!) */}
-            {selectedReport && (
-              <InfoWindow
-                position={{ lat: selectedReport.latitude, lng: selectedReport.longitude }}
-                pixelOffset={[0, -18]}
-                onCloseClick={() => setSelectedReportId(null)}
-              >
-                <div
-                  data-testid="report-map-popover"
-                  className="p-1 min-w-[190px] max-w-[230px] space-y-2 text-xs text-slate-800"
-                >
-                  <div>
-                    <div className="font-display font-bold text-slate-900">
-                      {PATH_REPORT_CATEGORIES[selectedReport.category].label}
-                    </div>
-                    <div className="text-[11px] font-mono-nums text-slate-500">
-                      {formatReportAge(selectedReport.updatedAt)} ·{' '}
-                      {computeReportConfidence(selectedReport)}% conf.
-                    </div>
-                    {selectedReport.note && (
-                      <p className="mt-1 text-[11px] text-slate-600 leading-snug">
-                        {selectedReport.note}
-                      </p>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-1.5 pt-1 border-t border-slate-100">
-                    <button
-                      type="button"
-                      onClick={() => handleVerifyReport(selectedReport.id, 'confirm')}
-                      className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-teal-50 hover:text-teal-800 text-[11px] font-medium inline-flex items-center gap-1"
-                    >
-                      <ThumbsUp className="w-3 h-3" aria-hidden="true" />
-                      {selectedReport.confirmations}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleVerifyReport(selectedReport.id, 'cleared');
-                        setSelectedReportId(null);
-                      }}
-                      className="h-7 px-2 rounded-lg bg-slate-100 hover:bg-emerald-50 hover:text-emerald-800 text-[11px] font-medium inline-flex items-center gap-1"
-                    >
-                      <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
-                      Cleared
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteReport(selectedReport.id)}
-                      aria-label="Remove street note"
-                      className="h-7 w-7 ml-auto rounded-lg text-slate-400 hover:text-rose-700 hover:bg-rose-50 inline-flex items-center justify-center"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                </div>
-              </InfoWindow>
-            )}
-
-            {/* Unrouted Pickable Candidate Markers (shown ONLY when user asks for options; all others clear on select!) */}
-            {candidateOptions.map((opt, idx) => {
-              const letter = String.fromCharCode(65 + idx);
-              const isHovered = hoveredOptionId === opt.id;
-              return (
-                <AdvancedMarkerWithRef
-                  key={`opt-${opt.id}`}
-                  stopId={`opt-${opt.id}`}
-                  onRegisterMarker={handleRegisterMarker}
-                  position={{ lat: opt.latitude, lng: opt.longitude }}
-                  zIndex={isHovered ? Z_INDEX_SELECTED : 500 + idx}
-                  title={`Select ${opt.name}`}
-                  collisionBehavior={CollisionBehavior.REQUIRED}
-                  onMarkerClick={() => handleSelectCandidateOption(opt)}
-                  onMouseEnter={() => setHoveredOptionId(opt.id)}
-                  onMouseLeave={() => setHoveredOptionId(null)}
-                >
-                  <div
-                    data-testid={`candidate-marker-${idx}`}
-                    className={`flex items-center gap-1.5 pl-1.5 pr-2.5 py-1 rounded-full border-2 shadow-md transition-all cursor-pointer select-none ${
-                      isHovered
-                        ? 'bg-teal-700 border-white text-white scale-110'
-                        : 'bg-white border-slate-800 text-slate-900 hover:border-teal-700 hover:scale-105'
-                    }`}
-                  >
-                    <span
-                      className={`w-5 h-5 rounded-full text-[11px] font-mono-nums font-bold flex items-center justify-center shrink-0 ${
-                        isHovered ? 'bg-white text-teal-800' : 'bg-slate-900 text-white'
-                      }`}
-                    >
-                      {letter}
-                    </span>
-                    <span className="text-[11px] font-semibold max-w-[120px] truncate">
-                      {opt.name}
-                    </span>
-                  </div>
-                </AdvancedMarkerWithRef>
-              );
-            })}
-
-            {/* Landmark Route Stop Markers (single focused pin when 1 goal; numbered 1..N for multi-stop tours) */}
-            {sortedStops.map(({ stop, originalIndex }, depthIdx) => {
-              const isSelected = selectedStop?.id === stop.id;
-              const isHovered = hoveredStopId === stop.id;
-              const isSingleGoal = stops.length === 1;
-              const zIndex = isSelected
-                ? Z_INDEX_SELECTED
-                : isHovered
-                  ? Z_INDEX_HOVER
-                  : depthIdx + 100;
-
-              return (
-                <AdvancedMarkerWithRef
-                  key={stop.id}
-                  stopId={stop.id}
-                  onRegisterMarker={handleRegisterMarker}
-                  position={{ lat: stop.latitude, lng: stop.longitude }}
-                  zIndex={zIndex}
-                  title={stop.name}
-                  collisionBehavior={CollisionBehavior.OPTIONAL_AND_HIDES_LOWER_PRIORITY}
-                  onMarkerClick={(marker) => void handleSelectStop(stop, marker)}
-                  onMouseEnter={() => setHoveredStopId(stop.id)}
-                  onMouseLeave={() => setHoveredStopId(null)}
-                >
-                  <div
-                    data-testid={isSingleGoal ? 'single-goal-marker' : `tour-stop-marker-${originalIndex}`}
-                    className={`group flex items-center gap-1.5 ${
-                      isSingleGoal ? 'pl-1.5 pr-2.5 py-1' : 'px-2 py-1'
-                    } rounded-full border-2 shadow-md transition-transform cursor-pointer ${
-                      stop.visited
-                        ? 'bg-slate-100 border-slate-400 text-slate-600 opacity-85'
-                        : isSelected
-                          ? 'bg-teal-700 border-white text-white scale-110'
-                          : 'bg-white border-teal-700 text-slate-900 hover:scale-105'
-                    }`}
-                  >
-                    <span
-                      className={`w-5 h-5 rounded-full text-[11px] font-mono-nums font-bold flex items-center justify-center shrink-0 ${
-                        stop.visited
-                          ? 'bg-slate-400 text-white'
-                          : isSelected
-                            ? 'bg-white text-teal-800'
-                            : 'bg-teal-700 text-white'
-                      }`}
-                    >
-                      {isSingleGoal ? (
-                        <MapPin className="w-3 h-3" aria-hidden="true" />
-                      ) : (
-                        originalIndex + 1
-                      )}
-                    </span>
-                    {stop.photoUrl && !failedPhotoStopIds[stop.id] && (
-                      <img
-                        src={stop.photoUrl}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        onError={() =>
-                          setFailedPhotoStopIds((prev) =>
-                            prev[stop.id] ? prev : { ...prev, [stop.id]: true }
-                          )
-                        }
-                        className="w-6 h-6 rounded-full object-cover shrink-0"
-                      />
-                    )}
-                    {isSingleGoal && (
-                      <span className="text-[11px] font-semibold max-w-[140px] truncate">
-                        {stop.name}
-                      </span>
-                    )}
-                  </div>
-                </AdvancedMarkerWithRef>
-              );
-            })}
-
-            {selectedStop && selectedMarkerEl && (
-              <InfoWindow
-                anchor={selectedMarkerEl}
-                pixelOffset={[0, -8]}
-                onCloseClick={() => {
-                  setSelectedStop(null);
-                  setSelectedMarkerEl(null);
-                }}
-              >
-                <div className="text-xs font-display font-semibold text-slate-900 px-1">
-                  {selectedStop.name}
-                </div>
-              </InfoWindow>
-            )}
-
-            {/* Rock-Solid Always-Visible User Location Marker + Accuracy Ring */}
-            <UserLocationLayer
-              fix={locationFix}
-              onClickMarker={handleRecenterUser}
+              onMapClick={(latLng) => {
+                if (mapClickMode === 'none') {
+                  if (selectedReportId) setSelectedReportId(null);
+                  return;
+                }
+                if (mapClickMode === 'pin_start') {
+                  setManualStartPin(latLng.lat, latLng.lng);
+                } else if (mapClickMode === 'add_stop') {
+                  handleAddStopAt(latLng.lat, latLng.lng);
+                }
+              }}
+              onClickUserMarker={handleRecenterUser}
               onDragManualPin={(nextPos) => setManualStartPin(nextPos.lat, nextPos.lng)}
-            />
-
-            {/* Double-Buffered Silent/Lively Google Routes API Layer */}
-            <RouteLayer
-              stops={stops}
-              originLocation={userLocation}
-              routeProfile={routeProfile}
-              isRoundTrip={isRoundTrip}
-              reports={reports}
-              selectedAlternativeId={selectedAlternativeId}
-              fitTrigger={fitTrigger}
-              retryTrigger={routeRetryTrigger}
-              mobileBottomPaddingPx={mobileBottomPaddingPx}
+              onSelectStop={(stop) => void handleSelectStop(stop)}
+              onSelectCandidateOption={(opt) => handleInspectCandidateOption(opt)}
+              onSelectNearbyPlace={(place) => void handleSelectStop(place)}
+              onSelectReport={handleSelectReportMarker}
+              onVerifyReport={handleVerifyReport}
+              onDeleteReport={handleDeleteReport}
+              onCloseReport={() => setSelectedReportId(null)}
               onRouteSummary={handleRouteSummary}
               onSelectAlternative={(altId) => setSelectedAlternativeId(altId)}
               onRouteError={setRouteError}
               onRouteLoading={setIsRouting}
             />
-          </GoogleMapView>
+          )}
         </main>
 
         {/* Mobile Floating Map Utility Buttons (grouped in thumb reach above the bottom sheet) */}
@@ -2741,7 +3376,7 @@ export function TourMapWorkspace({
           >
             <LocateFixed
               className={`w-4 h-4 ${
-                isLocating || isRefiningGps
+                isLocating
                   ? 'animate-spin'
                   : followMode === 'follow' && isTrackingLocation
                     ? 'text-white'
@@ -2751,11 +3386,7 @@ export function TourMapWorkspace({
               }`}
               aria-hidden="true"
             />
-            {isLocating
-              ? 'Locating...'
-              : isRefiningGps
-                ? 'Refining...'
-                : 'My location'}
+            {isLocating ? 'Locating...' : 'My location'}
           </button>
 
           <button
@@ -2792,6 +3423,50 @@ export function TourMapWorkspace({
             </button>
           )}
         </div>
+
+        {/* Desktop Floating Active Route Pill (instant distance, walk time, Steps, Start Walk) */}
+        {!isWalkMode && stops.length > 0 && !selectedStop && mapClickMode === 'none' && (
+          <div className="hidden md:flex pointer-events-none absolute z-20 left-[calc(50%+198px)] -translate-x-1/2 bottom-5 justify-center">
+            <div className="pointer-events-auto flex items-center gap-2.5 px-3.5 py-2 rounded-2xl bg-slate-900/92 backdrop-blur-md text-white shadow-xl border border-white/10">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2.5 h-2.5 rounded-full bg-teal-400 shrink-0" aria-hidden="true" />
+                <div className="min-w-0">
+                  <div className="text-xs font-display font-bold truncate max-w-[190px]">
+                    {stops.length === 1 ? stops[0].name : tourTheme || `${stops.length}-stop walk`}
+                  </div>
+                  <div className="text-[11px] font-mono-nums text-slate-300 truncate">
+                    {isRouting
+                      ? 'Calculating walking route...'
+                      : routeSummary
+                        ? `${formatDistance(routeSummary.distanceMeters)} · ${formatDuration(routeSummary.durationMillis)}`
+                        : typeof stops[0]?.legDistanceMeters === 'number'
+                          ? `${formatDistance(stops[0].legDistanceMeters)} · ~${stops[0].walkingMinutesFromPrev ?? 1} min walk`
+                          : `${stops.length} ${stops.length === 1 ? 'destination' : 'stops'}`}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubView('main');
+                  setActiveTab('route');
+                  setIsDesktopSidebarCollapsed(false);
+                }}
+                className="h-8 px-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold whitespace-nowrap transition-colors"
+              >
+                Steps
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsWalkMode(true)}
+                className="h-8 px-3 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 text-xs font-bold whitespace-nowrap inline-flex items-center gap-1 transition-colors"
+              >
+                <Navigation className="w-3.5 h-3.5" aria-hidden="true" />
+                Start Walk
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Active Live Walk Mode Guidance Strip */}
         {isWalkMode && walkProgress && !selectedStop && mapClickMode === 'none' && (
@@ -2839,7 +3514,7 @@ export function TourMapWorkspace({
           </div>
         )}
 
-        {/* Selected Landmark Floating Detail Card (positioned below search bar until xl so zero overlap at any width!) */}
+        {/* Selected Landmark Floating Detail Card (works for both route stops and previewed nearby/search places!) */}
         {selectedStop && (
           <div className="absolute z-30 top-16 md:top-[72px] xl:top-4 right-3 left-3 sm:left-auto sm:right-4 max-h-[calc(100%-14rem)] md:max-h-[calc(100%-5.5rem)] xl:max-h-[calc(100%-2rem)] overflow-y-auto wayfarer-scroll rounded-2xl">
             <LandmarkDetailCard
@@ -2847,12 +3522,15 @@ export function TourMapWorkspace({
               stop={selectedStop}
               stopIndex={Math.max(0, selectedStopIndex)}
               totalStops={stops.length}
+              isInRoute={selectedStopIndex >= 0}
               distanceFromUserMeters={selectedStopDistance.meters}
               walkMinutesFromUser={selectedStopDistance.mins}
               storyText={stopStory}
               isLoadingStory={isLoadingStory}
               isSwapping={swappingStopId === selectedStop.id}
               onPlayStory={(text) => speakText(text)}
+              onAddToRoute={handleAddPlaceToMainRoute}
+              onSetAsDestination={handleSetPlaceAsDestination}
               onToggleVisited={handleToggleVisited}
               onSwapStop={(stop) => void handleSwapStop(stop)}
               onFlagArea={handleFlagStopArea}
@@ -2870,140 +3548,171 @@ export function TourMapWorkspace({
               onClose={() => {
                 setSelectedStop(null);
                 setSelectedMarkerEl(null);
+                setPreviewPlace(null);
               }}
             />
           </div>
         )}
 
         {/* Wayfarer Companion (Desktop Sidebar + Mobile 3-Detent Draggable Sheet) */}
-        <TourSidebar
-          subView={subView}
-          onChangeSubView={setSubView}
-          activeTab={activeTab}
-          onChangeActiveTab={setActiveTab}
-          mobileSheetSnap={mobileSheetSnap}
-          onChangeMobileSheetSnap={setMobileSheetSnap}
-          currentArea={currentArea}
-          hasActiveLocation={hasActiveLocation}
-          onClearManualPin={handleClearManualPin}
-          stops={stops}
-          candidateOptions={candidateOptions}
-          hoveredOptionId={hoveredOptionId}
-          onHoverOption={setHoveredOptionId}
-          onSelectCandidateOption={handleSelectCandidateOption}
-          onShowAlternativeOptions={handleShowAlternativeOptions}
-          onDismissCandidateOptions={handleDismissCandidateOptions}
-          selectedStopId={selectedStop?.id ?? null}
-          messages={messages}
-          preferences={preferences}
-          capabilities={capabilities}
-          savedTours={savedTours}
-          followUpSuggestions={followUpSuggestions}
-          routeProfile={routeProfile}
-          isRoundTrip={isRoundTrip}
-          routeSummary={routeSummary}
-          routeError={routeError}
-          isRouting={isRouting}
-          tourTheme={tourTheme}
-          language={language}
-          isBusy={isBusy}
-          isPlayingAudio={isPlayingAudio}
-          isMuted={isMuted}
-          errorMessage={errorMessage}
-          preferredAiProvider={preferredAiProvider}
-          locationFix={locationFix}
-          isPickingStartPin={mapClickMode === 'pin_start'}
-          isAddingStopOnMap={mapClickMode === 'add_stop'}
-          isLocating={isLocating}
-          isRefiningGps={isRefiningGps}
-          locationError={locationError}
-          justSavedLabel={justSavedLabel}
-          activeReportsCount={activeReportsCount}
-          showReportsOnMap={showReportsOnMap}
-          onToggleShowReportsOnMap={() => setShowReportsOnMap((v) => !v)}
-          onRequestLocation={() =>
-            startLiveLocation(true, { releaseManualPin: true, forceAccept: true })
-          }
-          onRefreshLocation={refreshLiveGps}
-          onMoveStartNearFirstStop={handleMoveStartNearFirstStop}
-          onTogglePickStartPin={() => {
-            setMobileSheetSnap('peek');
-            setMapClickMode((m) => (m === 'pin_start' ? 'none' : 'pin_start'));
-          }}
-          onToggleAddStopOnMap={() => {
-            setMobileSheetSnap('peek');
-            setMapClickMode((m) => (m === 'add_stop' ? 'none' : 'add_stop'));
-          }}
-          onRecenterUser={handleRecenterUser}
-          onDismissLocationError={() => setLocationError(null)}
-          onChangeRouteProfile={(next) => {
-            setRouteProfile(next);
-            setSelectedAlternativeId(null);
-            setPreferences((prev) => ({ ...prev, routeProfile: next }));
-          }}
-          onToggleRoundTrip={() => {
-            setIsRoundTrip((v) => !v);
-            setSelectedAlternativeId(null);
-          }}
-          onSelectAlternative={(altId) => setSelectedAlternativeId(altId)}
-          onOptimizeOrder={handleOptimizeOrder}
-          onRetryRoute={() => setRouteRetryTrigger((n) => n + 1)}
-          onQuickFlagRoute={handleQuickFlagRoute}
-          isWalkMode={isWalkMode}
-          swappingStopId={swappingStopId}
-          onToggleWalkMode={() => {
-            setIsWalkMode((prev) => {
-              const next = !prev;
-              if (next) {
-                setSelectedStop(null);
-                setSelectedMarkerEl(null);
-                if (typeof window !== 'undefined' && window.innerWidth < 768) {
-                  setMobileSheetSnap('peek');
-                }
-                if (userLocation) {
-                  setFollowMode('follow');
-                  cameraApiRef.current?.centerOn(userLocation, 16, true);
-                } else {
-                  setFitTrigger((n) => n + 1);
-                }
-              }
-              return next;
-            });
-          }}
-          onPlanStartEndJourney={handlePlanStartEndJourney}
-          onSwapStop={(stop) => void handleSwapStop(stop)}
-          onSelectStop={(stop) => void handleSelectStop(stop)}
-          onToggleVisited={handleToggleVisited}
-          onMoveStop={handleMoveStop}
-          onRemoveStop={handleRemoveStop}
-          onReplayLastSpeech={(text) => speakText(text)}
-          onStopSpeech={() => {
-            stopActiveSpeech();
-            setIsPlayingAudio(false);
-          }}
-          onToggleMute={() => {
-            if (!isMuted) stopActiveSpeech();
-            setIsMuted((m) => !m);
-          }}
-          onResetTour={() => void handleResetTour()}
-          onSubmitPrompt={(text) => void handleSubmitPrompt(text)}
-          onChangePreferences={(next) => {
-            setPreferences(next);
-            if (next.routeProfile && next.routeProfile !== routeProfile) {
-              setRouteProfile(next.routeProfile);
-              setSelectedAlternativeId(null);
+        {(!isDesktopSidebarCollapsed || (typeof window !== 'undefined' && window.innerWidth < 768)) && (
+          <TourSidebar
+            subView={subView}
+            onChangeSubView={setSubView}
+            activeTab={activeTab}
+            onChangeActiveTab={setActiveTab}
+            mobileSheetSnap={mobileSheetSnap}
+            onChangeMobileSheetSnap={setMobileSheetSnap}
+            currentArea={currentArea}
+            hasActiveLocation={hasActiveLocation}
+            onClearManualPin={handleClearManualPin}
+            stops={stops}
+            candidateOptions={candidateOptions}
+            hoveredOptionId={hoveredOptionId}
+            onHoverOption={setHoveredOptionId}
+            onSelectCandidateOption={handleSelectCandidateOption}
+            onInspectCandidateOption={handleInspectCandidateOption}
+            onAddAllCandidateOptions={handleAddAllCandidateOptions}
+            onShowAlternativeOptions={handleShowAlternativeOptions}
+            onDismissCandidateOptions={handleDismissCandidateOptions}
+            selectedStopId={selectedStop?.id ?? null}
+            messages={messages}
+            preferences={preferences}
+            capabilities={capabilities}
+            savedTours={savedTours}
+            followUpSuggestions={followUpSuggestions}
+            routeProfile={routeProfile}
+            isRoundTrip={isRoundTrip}
+            routeSummary={routeSummary}
+            routeError={routeError}
+            isRouting={isRouting}
+            tourTheme={tourTheme}
+            language={language}
+            isBusy={isBusy}
+            isPlayingAudio={isPlayingAudio}
+            isMuted={isMuted}
+            errorMessage={errorMessage}
+            preferredAiProvider={preferredAiProvider}
+            groqApiKey={groqApiKey}
+            nearbyPlaces={nearbyPlaces}
+            nearbyCategory={nearbyCategory}
+            isLoadingNearby={isLoadingNearby}
+            showNearbyPins={showNearbyPins}
+            canSearchMovedArea={canSearchMovedArea}
+            referenceCenter={biasCenter ?? userLocation}
+            onChangeNearbyCategory={(cat) => {
+              setNearbyCategory(cat);
+              setNearbyRefreshNonce((n) => n + 1);
+            }}
+            onRefreshNearby={() => setNearbyRefreshNonce((n) => n + 1)}
+            onToggleShowNearbyPins={() => setShowNearbyPins((v) => !v)}
+            onAddPlaceToMainRoute={handleAddPlaceToMainRoute}
+            onFocusNearbyPlace={(place) => void handleSelectStop(place)}
+            onChangeGroqApiKey={setGroqApiKey}
+            onToggleDesktopCollapse={() => setIsDesktopSidebarCollapsed((v) => !v)}
+            locationFix={locationFix}
+            isPickingStartPin={mapClickMode === 'pin_start'}
+            isAddingStopOnMap={mapClickMode === 'add_stop'}
+            isLocating={isLocating}
+            isRefiningGps={isRefiningGps}
+            locationError={locationError}
+            justSavedLabel={justSavedLabel}
+            activeReportsCount={activeReportsCount}
+            showReportsOnMap={showReportsOnMap}
+            onToggleShowReportsOnMap={() => setShowReportsOnMap((v) => !v)}
+            onRequestLocation={() =>
+              startLiveLocation(true, { releaseManualPin: true, forceAccept: true })
             }
-          }}
-          onChangeAiProvider={setPreferredAiProvider}
-          onApplyAndPlanWithPreferences={handleApplyAndPlanWithPreferences}
-          onPreviewVoice={handlePreviewVoice}
-          onSaveCurrentTour={handleSaveCurrentTour}
-          onLoadTour={handleLoadTour}
-          onToggleFavoriteTour={handleToggleFavoriteTour}
-          onRenameSavedTour={handleRenameSavedTour}
-          onDeleteSavedTour={handleDeleteSavedTour}
-        />
-      </div>
-    </APIProvider>
+            onRefreshLocation={refreshLiveGps}
+            onMoveStartNearFirstStop={handleMoveStartNearFirstStop}
+            onTogglePickStartPin={() => {
+              setMobileSheetSnap('peek');
+              setMapClickMode((m) => (m === 'pin_start' ? 'none' : 'pin_start'));
+            }}
+            onToggleAddStopOnMap={() => {
+              setMobileSheetSnap('peek');
+              setMapClickMode((m) => (m === 'add_stop' ? 'none' : 'add_stop'));
+            }}
+            onRecenterUser={handleRecenterUser}
+            onDismissLocationError={() => setLocationError(null)}
+            onChangeRouteProfile={(next) => {
+              setRouteProfile(next);
+              setSelectedAlternativeId(null);
+              setPreferences((prev) => ({ ...prev, routeProfile: next }));
+            }}
+            onToggleRoundTrip={() => {
+              setIsRoundTrip((v) => !v);
+              setSelectedAlternativeId(null);
+            }}
+            onSelectAlternative={(altId) => setSelectedAlternativeId(altId)}
+            onOptimizeOrder={handleOptimizeOrder}
+            onRetryRoute={() => setRouteRetryTrigger((n) => n + 1)}
+            onQuickFlagRoute={handleQuickFlagRoute}
+            isWalkMode={isWalkMode}
+            swappingStopId={swappingStopId}
+            onToggleWalkMode={() => {
+              setIsWalkMode((prev) => {
+                const next = !prev;
+                if (next) {
+                  setSelectedStop(null);
+                  setSelectedMarkerEl(null);
+                  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+                    setMobileSheetSnap('peek');
+                  }
+                  if (userLocation) {
+                    setFollowMode('follow');
+                    cameraApiRef.current?.centerOn(userLocation, 16, true);
+                  } else {
+                    setFitTrigger((n) => n + 1);
+                  }
+                }
+                return next;
+              });
+            }}
+            onPlanStartEndJourney={handlePlanStartEndJourney}
+            onSwapStop={(stop) => void handleSwapStop(stop)}
+            onSelectStop={(stop) => void handleSelectStop(stop)}
+            onToggleVisited={handleToggleVisited}
+            onMoveStop={handleMoveStop}
+            onRemoveStop={handleRemoveStop}
+            onReplayLastSpeech={(text) => speakText(text)}
+            onStopSpeech={() => {
+              stopActiveSpeech();
+              setIsPlayingAudio(false);
+            }}
+            onToggleMute={() => {
+              if (!isMuted) stopActiveSpeech();
+              setIsMuted((m) => !m);
+            }}
+            onResetTour={() => void handleResetTour()}
+            onSubmitPrompt={(text) => void handleSubmitPrompt(text)}
+            onChangePreferences={(next) => {
+              setPreferences(next);
+              if (next.routeProfile && next.routeProfile !== routeProfile) {
+                setRouteProfile(next.routeProfile);
+                setSelectedAlternativeId(null);
+              }
+            }}
+            onChangeAiProvider={setPreferredAiProvider}
+            onApplyAndPlanWithPreferences={handleApplyAndPlanWithPreferences}
+            onPreviewVoice={handlePreviewVoice}
+            onSaveCurrentTour={handleSaveCurrentTour}
+            onLoadTour={handleLoadTour}
+            onToggleFavoriteTour={handleToggleFavoriteTour}
+            onRenameSavedTour={handleRenameSavedTour}
+            onDeleteSavedTour={handleDeleteSavedTour}
+          />
+        )}
+    </div>
   );
+
+  if (useGoogleMap) {
+    return (
+      <APIProvider apiKey={mapsApiKey} libraries={['places', 'routes', 'marker']}>
+        {mapWorkspaceBody}
+      </APIProvider>
+    );
+  }
+
+  return mapWorkspaceBody;
 }

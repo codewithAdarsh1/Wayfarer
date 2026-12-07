@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Bookmark, MapPin, Pencil, Search, Star, Trash2, Check, X } from 'lucide-react';
+import { Bookmark, MapPin, MessageSquare, Pencil, Search, Star, Trash2, Check, X } from 'lucide-react';
 import type { LandmarkStop, SavedTourPlan } from '../shared/types';
 import {
   filterAndSortSavedTours,
@@ -13,7 +13,7 @@ type SavedToursPanelProps = {
   currentArea: string;
   tourTheme?: string;
   onSaveCurrentTour: (title: string) => void;
-  onLoadTour: (tour: SavedTourPlan) => void;
+  onLoadTour: (tour: SavedTourPlan, openTab?: 'route' | 'chat') => void;
   onToggleFavorite: (tourId: string) => void;
   onRenameTour: (tourId: string, title: string) => void;
   onDeleteTour: (tourId: string) => void;
@@ -265,14 +265,24 @@ export function SavedToursPanel({
                   {tour.stops.map((s) => s.name).join(' -> ')}
                 </p>
 
-                <button
-                  type="button"
-                  onClick={() => onLoadTour(tour)}
-                  className="w-full h-9 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
-                  Load Route on Map
-                </button>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => onLoadTour(tour, 'chat')}
+                    className="h-9 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                    Continue in Chat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onLoadTour(tour, 'route')}
+                    className="h-9 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-200 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
+                    Route Steps
+                  </button>
+                </div>
               </li>
             );
           })}

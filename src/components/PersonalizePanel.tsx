@@ -1,5 +1,7 @@
-import { Check, Compass, RotateCcw, Volume2 } from 'lucide-react';
+import { useState } from 'react';
+import { Check, Compass, EyeOff, KeyRound, RotateCcw, Volume2 } from 'lucide-react';
 import type {
+  AiProviderId,
   GuideVoiceName,
   RouteProfile,
   ServiceCapabilities,
@@ -8,14 +10,17 @@ import type {
 } from '../shared/types';
 import { createEmptyPreferences } from '../shared/tourLogic';
 import { ROUTE_PROFILE_META } from '../shared/routeQuality';
+import { testGroqKey } from '../utils/clientApi';
 
 type PersonalizePanelProps = {
   preferences: UserPreferences;
   capabilities: ServiceCapabilities | null;
-  preferredAiProvider: 'gemini' | 'openai';
+  preferredAiProvider: AiProviderId;
+  groqApiKey: string;
   isBusy: boolean;
   onChangePreferences: (next: UserPreferences) => void;
-  onChangeAiProvider: (provider: 'gemini' | 'openai') => void;
+  onChangeAiProvider: (provider: AiProviderId) => void;
+  onChangeGroqApiKey: (key: string) => void;
   onApplyAndPlan: () => void;
   onPreviewVoice: (voiceName: GuideVoiceName) => void;
 };
@@ -92,9 +97,11 @@ export function PersonalizePanel({
   preferences,
   capabilities,
   preferredAiProvider,
+  groqApiKey,
   isBusy,
   onChangePreferences,
   onChangeAiProvider,
+  onChangeGroqApiKey,
   onApplyAndPlan,
   onPreviewVoice,
 }: PersonalizePanelProps) {
@@ -102,6 +109,27 @@ export function PersonalizePanel({
   const activeVoice = preferences.voiceName ?? 'Kore';
   const activeDuration = preferences.duration ?? 'classic';
   const activeLang = preferences.preferredLanguage ?? 'Auto';
+  const [groqTestStatus, setGroqTestStatus] = useState<{
+    testing: boolean;
+    valid?: boolean;
+    message?: string;
+  }>({ testing: false });
+
+  const handleTestGroqKey = async () => {
+    setGroqTestStatus({ testing: true });
+    try {
+      const res = await testGroqKey(groqApiKey);
+      setGroqTestStatus({
+        testing: false,
+        valid: res.valid,
+        message: res.valid
+          ? `Connected (${res.source === 'browser' ? 'browser key' : 'server .env key'})`
+          : res.error || 'Invalid Groq key',
+      });
+    } catch {
+      setGroqTestStatus({ testing: false, valid: false, message: 'Test failed' });
+    }
+  };
 
   const activeProfile = preferences.routeProfile ?? 'balanced';
 
@@ -360,31 +388,123 @@ export function PersonalizePanel({
           </div>
         </div>
 
-        {capabilities?.openai && (
-          <div className="space-y-1.5">
-            <span className="block text-xs text-slate-500">Guide Engine</span>
-            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
-              {(['gemini', 'openai'] as const).map((provider) => {
-                const active = preferredAiProvider === provider;
-                return (
-                  <button
-                    key={provider}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onChangeAiProvider(provider)}
-                    className={`py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                      active
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {provider === 'gemini' ? 'Gemini' : 'GPT-4o'}
-                  </button>
-                );
-              })}
-            </div>
+        {/* Free AI Engine & Groq API Key */}
+        <div className="pt-3 border-t border-slate-100 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-display text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5 text-teal-700" aria-hidden="true" />
+              AI Engine (Free Groq &amp; Local)
+            </span>
+            {(capabilities?.groq || groqApiKey.trim().length > 10) && (
+              <span className="text-[11px] font-medium text-teal-700">Groq ready</span>
+            )}
           </div>
-        )}
+
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl">
+            {(
+              [
+                { id: 'groq', label: 'Groq (Free)' },
+                { id: 'local', label: 'Free Local' },
+                ...(capabilities?.gemini ? [{ id: 'gemini', label: 'Gemini' }] : []),
+                ...(capabilities?.openai ? [{ id: 'openai', label: 'GPT-4o' }] : []),
+              ] as Array<{ id: AiProviderId; label: string }>
+            ).map((provider) => {
+              const active = preferredAiProvider === provider.id;
+              return (
+                <button
+                  key={provider.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onChangeAiProvider(provider.id)}
+                  className={`py-1.5 px-2 rounded-lg text-xs font-medium transition-colors ${
+                    active
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {provider.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-[11px] text-slate-500 flex items-center justify-between gap-2">
+              <span>
+                {capabilities?.groq
+                  ? 'Override server Groq key (optional)'
+                  : 'Groq API Key (free at console.groq.com)'}
+              </span>
+              {groqApiKey && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeGroqApiKey('');
+                    setGroqTestStatus({ testing: false });
+                  }}
+                  className="text-rose-600 hover:text-rose-800 font-medium underline"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <input
+                type="password"
+                aria-label="Groq API Key"
+                value={groqApiKey}
+                onChange={(e) => {
+                  onChangeGroqApiKey(e.target.value);
+                  if (groqTestStatus.message) setGroqTestStatus({ testing: false });
+                }}
+                placeholder={
+                  capabilities?.groq ? 'Using server .env key (paste to override)' : 'gsk_... (stored in your browser)'
+                }
+                autoComplete="off"
+                className="flex-1 min-w-0 h-9 px-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-600"
+              />
+              <button
+                type="button"
+                disabled={groqTestStatus.testing}
+                onClick={() => void handleTestGroqKey()}
+                className="h-9 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
+              >
+                {groqTestStatus.testing ? 'Testing...' : 'Test'}
+              </button>
+            </div>
+            {groqTestStatus.message && (
+              <p
+                className={`text-[11px] font-medium ${
+                  groqTestStatus.valid ? 'text-teal-700' : 'text-rose-700'
+                }`}
+              >
+                {groqTestStatus.message}
+              </p>
+            )}
+          </div>
+
+          <button
+            type="button"
+            aria-pressed={Boolean(preferences.cleanMapMode)}
+            onClick={() =>
+              onChangePreferences({
+                ...preferences,
+                cleanMapMode: !preferences.cleanMapMode,
+              })
+            }
+            className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border text-xs font-medium transition-colors ${
+              preferences.cleanMapMode
+                ? 'bg-slate-900 border-slate-900 text-white'
+                : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+              Clean Map Mode (hide extra clutter)
+            </span>
+            <span>{preferences.cleanMapMode ? 'On' : 'Off'}</span>
+          </button>
+        </div>
       </div>
 
       {/* Actions */}

@@ -36,3 +36,33 @@ test('TtlCache evicts oldest entry when maxEntries is exceeded', () => {
   assert.equal(cache.get('k1'), 1);
   assert.equal(cache.get('k3'), 3);
 });
+
+test('TtlCache.coalesce skips caching when shouldCache returns false (e.g. coordinate fallback)', async () => {
+  const cache = new TtlCache<string>(10, 5000);
+  let calls = 0;
+
+  const first = await cache.coalesce(
+    'rev:26.452,87.271',
+    async () => {
+      calls += 1;
+      return '26.4520, 87.2710';
+    },
+    5000,
+    (val) => !/^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(val)
+  );
+  assert.equal(first, '26.4520, 87.2710');
+  assert.equal(cache.get('rev:26.452,87.271'), undefined);
+
+  const second = await cache.coalesce(
+    'rev:26.452,87.271',
+    async () => {
+      calls += 1;
+      return 'Tinpaini, Biratnagar';
+    },
+    5000,
+    (val) => !/^-?\d+(?:\.\d+)?,\s*-?\d+(?:\.\d+)?$/.test(val)
+  );
+  assert.equal(calls, 2);
+  assert.equal(second, 'Tinpaini, Biratnagar');
+  assert.equal(cache.get('rev:26.452,87.271'), 'Tinpaini, Biratnagar');
+});

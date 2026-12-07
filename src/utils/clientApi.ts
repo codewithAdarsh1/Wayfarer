@@ -1,7 +1,9 @@
 import type {
+  AiProviderId,
   GuideAnswerResponse,
   LandmarkStop,
   LatLngLiteral,
+  NearbyPlaceCategory,
   PathQualityReport,
   PathReportCategory,
   PathReportSeverity,
@@ -24,6 +26,20 @@ export async function fetchCapabilities(): Promise<ServiceCapabilities> {
     throw new Error('Failed to load service capabilities.');
   }
   return (await res.json()) as ServiceCapabilities;
+}
+
+export async function testGroqKey(
+  groqApiKey?: string
+): Promise<{ valid: boolean; source: 'browser' | 'env' | 'none'; error?: string }> {
+  const res = await fetch('/api/ai/test-groq', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ groqApiKey: groqApiKey || undefined }),
+  });
+  if (!res.ok) {
+    return { valid: false, source: 'none', error: 'Failed to check Groq key.' };
+  }
+  return (await res.json()) as { valid: boolean; source: 'browser' | 'env' | 'none'; error?: string };
 }
 
 export async function fetchReverseGeocode(
@@ -53,7 +69,8 @@ export async function requestGuideAnswer(params: {
   userLongitude?: number;
   routeProfile?: RouteProfile;
   isFirstRequest: boolean;
-  preferredProvider?: 'gemini' | 'openai';
+  preferredProvider?: AiProviderId;
+  groqApiKey?: string;
   mode?: 'tour' | 'story';
   targetStopName?: string;
   stopContext?: {
@@ -171,7 +188,8 @@ export class ApiRequestError extends Error {
 export async function transcribeVoiceRecording(params: {
   audioBase64: string;
   mimeType: string;
-  provider?: 'gemini' | 'openai';
+  provider?: AiProviderId;
+  groqApiKey?: string;
 }): Promise<{ text: string; providerUsed: string }> {
   const res = await fetch('/api/transcribe', {
     method: 'POST',
@@ -193,8 +211,29 @@ export async function transcribeVoiceRecording(params: {
   }
   return {
     text: data.text || '',
-    providerUsed: data.providerUsed || 'gemini',
+    providerUsed: data.providerUsed || 'groq',
   };
+}
+
+export async function fetchNearbyPlaces(params: {
+  lat: number;
+  lng: number;
+  category?: NearbyPlaceCategory;
+  radius?: number;
+  signal?: AbortSignal;
+}): Promise<LandmarkStop[]> {
+  const qs = new URLSearchParams({
+    lat: params.lat.toFixed(5),
+    lng: params.lng.toFixed(5),
+    category: params.category ?? 'all',
+    radius: String(params.radius ?? 3000),
+  });
+  const res = await fetch(`/api/places/nearby?${qs.toString()}`, {
+    signal: params.signal,
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as { places?: LandmarkStop[] };
+  return Array.isArray(data.places) ? data.places : [];
 }
 
 export async function fetchSynthesizedSpeech(params: {
@@ -274,8 +313,23 @@ export type OpenWalkRouteDto = {
   legs: RouteLegInfo[];
   distanceMeters: number;
   durationMillis: number;
-  source: 'osrm';
+  source: 'osrm' | 'google';
 };
+
+export async function fetchPlaceDetailsById(
+  placeId: string,
+  signal?: AbortSignal
+): Promise<LandmarkStop | null> {
+  const cleanId = placeId.trim();
+  if (!cleanId) return null;
+  const res = await fetch(
+    `/api/places/details?placeId=${encodeURIComponent(cleanId)}`,
+    { signal }
+  );
+  if (!res.ok) return null;
+  const data = (await res.json()) as { place?: LandmarkStop };
+  return data.place ?? null;
+}
 
 export async function fetchOpenWalkRoutes(
   waypoints: LatLngLiteral[],

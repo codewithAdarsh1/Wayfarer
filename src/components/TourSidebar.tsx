@@ -3,11 +3,13 @@ import {
   ArrowLeft,
   Bookmark,
   Check,
+  Compass,
   LocateFixed,
   Map as MapIcon,
   MapPin,
   MessageSquare,
   Mic,
+  Plus,
   RefreshCw,
   RotateCcw,
   Route as RouteIcon,
@@ -17,9 +19,12 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiProviderId,
   GuideMessage,
   GuideVoiceName,
   LandmarkStop,
+  LatLngLiteral,
+  NearbyPlaceCategory,
   PathReportCategory,
   RouteProfile,
   RouteSummaryInfo,
@@ -34,6 +39,7 @@ import {
   formatLocationAccuracy,
 } from '../shared/tourLogic';
 import { ROUTE_PROFILE_META } from '../shared/routeQuality';
+import { NearbyPlacesPanel } from './NearbyPlacesPanel';
 import { PersonalizePanel } from './PersonalizePanel';
 import { SavedToursPanel } from './SavedToursPanel';
 import { RouteManagerPanel } from './RouteManagerPanel';
@@ -46,7 +52,7 @@ import {
 const WAYFARER_EMBLEM = '/src/assets/images/wayfarer_brand_emblem_1796485708933.jpg';
 
 export type SidebarSubView = 'main' | 'settings' | 'saved';
-export type SidebarMainTab = 'chat' | 'route' | 'voice';
+export type SidebarMainTab = 'chat' | 'nearby' | 'route' | 'voice';
 export type MobileSheetSnap = 'peek' | 'half' | 'full';
 
 type TourSidebarProps = {
@@ -64,6 +70,8 @@ type TourSidebarProps = {
   hoveredOptionId: string | null;
   onHoverOption: (optionId: string | null) => void;
   onSelectCandidateOption: (option: LandmarkStop, messageId?: string) => void;
+  onInspectCandidateOption?: (option: LandmarkStop) => void;
+  onAddAllCandidateOptions?: () => void;
   onShowAlternativeOptions: (options: LandmarkStop[], messageId: string) => void;
   onDismissCandidateOptions: () => void;
   selectedStopId: string | null;
@@ -83,7 +91,21 @@ type TourSidebarProps = {
   isPlayingAudio: boolean;
   isMuted: boolean;
   errorMessage: string | null;
-  preferredAiProvider: 'gemini' | 'openai';
+  preferredAiProvider: AiProviderId;
+  groqApiKey: string;
+  nearbyPlaces: LandmarkStop[];
+  nearbyCategory: NearbyPlaceCategory;
+  isLoadingNearby: boolean;
+  showNearbyPins: boolean;
+  canSearchMovedArea: boolean;
+  referenceCenter: LatLngLiteral | null;
+  onChangeNearbyCategory: (cat: NearbyPlaceCategory) => void;
+  onRefreshNearby: () => void;
+  onToggleShowNearbyPins: () => void;
+  onAddPlaceToMainRoute: (place: LandmarkStop) => void;
+  onFocusNearbyPlace: (place: LandmarkStop) => void;
+  onChangeGroqApiKey: (key: string) => void;
+  onToggleDesktopCollapse?: () => void;
   locationFix: StabilizedLocationFix | null;
   isPickingStartPin: boolean;
   isAddingStopOnMap: boolean;
@@ -126,11 +148,11 @@ type TourSidebarProps = {
   onResetTour: () => void;
   onSubmitPrompt: (text: string) => void;
   onChangePreferences: (next: UserPreferences) => void;
-  onChangeAiProvider: (provider: 'gemini' | 'openai') => void;
+  onChangeAiProvider: (provider: AiProviderId) => void;
   onApplyAndPlanWithPreferences: () => void;
   onPreviewVoice: (voiceName: GuideVoiceName) => void;
   onSaveCurrentTour: (title: string) => void;
-  onLoadTour: (tour: SavedTourPlan) => void;
+  onLoadTour: (tour: SavedTourPlan, openTab?: 'route' | 'chat') => void;
   onToggleFavoriteTour: (tourId: string) => void;
   onRenameSavedTour: (tourId: string, title: string) => void;
   onDeleteSavedTour: (tourId: string) => void;
@@ -157,6 +179,8 @@ export function TourSidebar({
   hoveredOptionId,
   onHoverOption,
   onSelectCandidateOption,
+  onInspectCandidateOption,
+  onAddAllCandidateOptions,
   onShowAlternativeOptions,
   onDismissCandidateOptions,
   selectedStopId,
@@ -177,6 +201,20 @@ export function TourSidebar({
   isMuted,
   errorMessage,
   preferredAiProvider,
+  groqApiKey,
+  nearbyPlaces,
+  nearbyCategory,
+  isLoadingNearby,
+  showNearbyPins,
+  canSearchMovedArea,
+  referenceCenter,
+  onChangeNearbyCategory,
+  onRefreshNearby,
+  onToggleShowNearbyPins,
+  onAddPlaceToMainRoute,
+  onFocusNearbyPlace,
+  onChangeGroqApiKey,
+  onToggleDesktopCollapse,
   locationFix,
   isPickingStartPin,
   isAddingStopOnMap,
@@ -225,6 +263,7 @@ export function TourSidebar({
   onDeleteSavedTour,
 }: TourSidebarProps) {
   const [dismissedCoarseKey, setDismissedCoarseKey] = useState<string | null>(null);
+  const [dismissedProviderNotice, setDismissedProviderNotice] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
@@ -250,7 +289,8 @@ export function TourSidebar({
   const userLocation = locationFix?.position ?? null;
   const locationSource = locationFix?.source ?? null;
   const coarseKey =
-    locationFix?.source === 'gps' && locationFix.tier === 'coarse'
+    locationFix?.source === 'gps' &&
+    (locationFix.tier === 'coarse' || locationFix.accuracyMeters > 80)
       ? `${locationFix.position.lat.toFixed(2)},${locationFix.position.lng.toFixed(2)}`
       : null;
   const showCoarseNotice = Boolean(coarseKey && coarseKey !== dismissedCoarseKey);
@@ -273,6 +313,7 @@ export function TourSidebar({
   } = useVoiceRecorder({
     isBusy,
     preferredProvider: preferredAiProvider,
+    groqApiKey,
     onSubmitPrompt,
   });
 
@@ -569,16 +610,28 @@ export function TourSidebar({
           >
             <Settings className="w-4 h-4" aria-hidden="true" />
           </button>
+
+          {onToggleDesktopCollapse && (
+            <button
+              type="button"
+              onClick={onToggleDesktopCollapse}
+              aria-label="Hide panel to focus on map"
+              title="Focus on map"
+              className="hidden md:inline-flex h-8 w-8 rounded-xl items-center justify-center text-slate-500 hover:text-slate-900 hover:bg-slate-100 transition-colors"
+            >
+              <MapIcon className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Clean 3-Tab Switcher: Chat | Route | Voice */}
+      {/* Clean 4-Tab Switcher: Chat | Nearby | Route | Voice */}
       {subView === 'main' && (
         <div className="px-4 pb-2.5 shrink-0">
           <div
             role="tablist"
             aria-label="Workspace sections"
-            className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-2xl"
+            className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-2xl"
           >
             <button
               type="button"
@@ -589,7 +642,7 @@ export function TourSidebar({
                 onChangeActiveTab('chat');
                 if (isMobileViewport && mobileSheetSnap === 'peek') onChangeMobileSheetSnap('half');
               }}
-              className={`py-2 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
+              className={`py-2 px-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 transition-all whitespace-nowrap shrink-0 ${
                 activeTab === 'chat'
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-500 hover:text-slate-900'
@@ -602,13 +655,32 @@ export function TourSidebar({
             <button
               type="button"
               role="tab"
+              data-testid="tab-nearby"
+              aria-selected={activeTab === 'nearby'}
+              onClick={() => {
+                onChangeActiveTab('nearby');
+                if (isMobileViewport && mobileSheetSnap === 'peek') onChangeMobileSheetSnap('half');
+              }}
+              className={`py-2 px-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 transition-all whitespace-nowrap shrink-0 ${
+                activeTab === 'nearby'
+                  ? 'bg-white text-teal-800 shadow-sm'
+                  : 'text-slate-500 hover:text-slate-900'
+              }`}
+            >
+              <Compass className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Nearby</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
               data-testid="tab-route"
               aria-selected={activeTab === 'route'}
               onClick={() => {
                 onChangeActiveTab('route');
                 if (isMobileViewport && mobileSheetSnap === 'peek') onChangeMobileSheetSnap('half');
               }}
-              className={`py-2 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
+              className={`py-2 px-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 transition-all whitespace-nowrap shrink-0 ${
                 activeTab === 'route'
                   ? 'bg-white text-teal-800 shadow-sm'
                   : 'text-slate-500 hover:text-slate-900'
@@ -630,7 +702,7 @@ export function TourSidebar({
                 onChangeActiveTab('voice');
                 if (isMobileViewport && mobileSheetSnap === 'peek') onChangeMobileSheetSnap('half');
               }}
-              className={`py-2 px-2 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-all whitespace-nowrap shrink-0 ${
+              className={`py-2 px-1.5 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-1 transition-all whitespace-nowrap shrink-0 ${
                 activeTab === 'voice'
                   ? 'bg-white text-teal-800 shadow-sm'
                   : 'text-slate-500 hover:text-slate-900'
@@ -694,7 +766,7 @@ export function TourSidebar({
           >
             <div className="flex items-start justify-between gap-2">
               <span className="leading-snug">
-                Approximate Wi-Fi location ({accText}). Drag or move your pin if it looks off.
+                Approximate Wi-Fi/ISP location ({accText}). Wrong city or spot? Search above or adjust your pin.
               </span>
               <button
                 type="button"
@@ -754,15 +826,40 @@ export function TourSidebar({
             preferences={preferences}
             capabilities={capabilities}
             preferredAiProvider={preferredAiProvider}
+            groqApiKey={groqApiKey}
             isBusy={isBusy}
             onChangePreferences={onChangePreferences}
             onChangeAiProvider={onChangeAiProvider}
+            onChangeGroqApiKey={onChangeGroqApiKey}
             onApplyAndPlan={() => {
               onChangeSubView('main');
               onChangeActiveTab('chat');
               onApplyAndPlanWithPreferences();
             }}
             onPreviewVoice={onPreviewVoice}
+          />
+        )}
+
+        {/* Main Tab: Nearby Places */}
+        {subView === 'main' && activeTab === 'nearby' && (
+          <NearbyPlacesPanel
+            places={nearbyPlaces}
+            category={nearbyCategory}
+            isLoading={isLoadingNearby}
+            hasActiveLocation={Boolean(hasActiveLocation)}
+            currentArea={currentArea}
+            userLocation={userLocation}
+            referenceCenter={referenceCenter}
+            stops={stops}
+            showNearbyPins={showNearbyPins}
+            isLocating={isLocating}
+            canSearchMovedArea={canSearchMovedArea}
+            onChangeCategory={onChangeNearbyCategory}
+            onRefreshArea={onRefreshNearby}
+            onToggleShowNearbyPins={onToggleShowNearbyPins}
+            onAddToMainRoute={onAddPlaceToMainRoute}
+            onFocusPlace={onFocusNearbyPlace}
+            onRequestLocation={onRequestLocation}
           />
         )}
 
@@ -903,31 +1000,54 @@ export function TourSidebar({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onChangeRouteProfile(quickRouteSwapProfile)}
-                  className="h-7 px-2.5 rounded-xl bg-white text-[11px] font-semibold text-teal-800 hover:bg-teal-50 shadow-xs transition-colors whitespace-nowrap shrink-0"
+                  onClick={onToggleWalkMode}
+                  className={`h-7 px-2.5 rounded-xl text-[11px] font-semibold shadow-xs transition-colors whitespace-nowrap shrink-0 ${
+                    isWalkMode
+                      ? 'bg-slate-900 text-white hover:bg-slate-800'
+                      : 'bg-teal-700 text-white hover:bg-teal-800'
+                  }`}
                 >
-                  {routeProfile === 'quiet' ? 'Try lively' : 'Go silent'}
+                  {isWalkMode ? 'Walking' : 'Start Walk'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeRouteProfile(quickRouteSwapProfile)}
+                  className="h-7 px-2 rounded-xl bg-white text-[11px] font-semibold text-teal-800 hover:bg-teal-50 shadow-xs transition-colors whitespace-nowrap shrink-0"
+                >
+                  {routeProfile === 'quiet' ? 'Lively' : 'Silent'}
                 </button>
               </div>
             )}
 
-            {/* Slim choosing-destination notice when comparing unrouted options */}
-            {candidateOptions.length > 0 && stops.length === 0 && (
+            {/* Slim choosing-destination notice when comparing options (non-destructive for multi-stop tourists!) */}
+            {candidateOptions.length > 0 && (
               <div
                 data-testid="choose-option-banner"
                 className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-slate-900 text-white text-xs shrink-0"
               >
                 <span className="truncate font-medium">
-                  Pick 1 of {candidateOptions.length} — others clear automatically
+                  {candidateOptions.length} {candidateOptions.length === 1 ? 'option' : 'options'} on map
                 </span>
-                <button
-                  type="button"
-                  onClick={onDismissCandidateOptions}
-                  aria-label="Clear options"
-                  className="p-0.5 rounded-lg text-slate-300 hover:text-white shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" aria-hidden="true" />
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onAddAllCandidateOptions && candidateOptions.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={onAddAllCandidateOptions}
+                      className="px-2 py-0.5 rounded-lg bg-teal-500 hover:bg-teal-400 text-slate-950 text-[11px] font-bold whitespace-nowrap transition-colors"
+                    >
+                      + Add all
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onDismissCandidateOptions}
+                    aria-label="Clear unselected options"
+                    className="px-2 py-0.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap"
+                  >
+                    Clear
+                    <X className="w-3 h-3" aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             )}
 
@@ -966,6 +1086,25 @@ export function TourSidebar({
                       <span>{isLocating ? 'Finding location...' : 'Use live location'}</span>
                     </button>
                   )}
+                  <div className="pt-1 flex flex-wrap gap-1.5">
+                    {[
+                      'Nearest pharmacy',
+                      'Cafes nearby',
+                      'Temples & sights',
+                      'Parks nearby',
+                      'Must-see walk',
+                    ].map((quickPrompt) => (
+                      <button
+                        key={quickPrompt}
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => onSubmitPrompt(quickPrompt)}
+                        className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-teal-50 text-slate-700 hover:text-teal-900 text-xs font-medium transition-colors"
+                      >
+                        {quickPrompt}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -1001,6 +1140,28 @@ export function TourSidebar({
                             <p className="mt-1.5 pt-1.5 border-t border-slate-200/70 text-[11px] font-medium text-teal-800">
                               {msg.routeActionApplied}
                             </p>
+                          )}
+                          {!isUser && msg.providerNotice && !dismissedProviderNotice && (
+                            <div className="mt-1.5 pt-1.5 border-t border-amber-200/80 flex items-center justify-between gap-2 text-[11px] text-amber-900">
+                              <span className="truncate">
+                                Free Local AI active —{' '}
+                                <button
+                                  type="button"
+                                  onClick={() => onChangeSubView('settings')}
+                                  className="font-semibold underline hover:text-amber-950"
+                                >
+                                  Update Groq key
+                                </button>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setDismissedProviderNotice(true)}
+                                aria-label="Dismiss AI notice"
+                                className="p-0.5 text-amber-700 hover:text-amber-950 shrink-0"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
                           )}
                           {!isUser && selectedOpt && msg.options && msg.options.length > 1 && (
                             <div className="mt-2 pt-2 border-t border-slate-200/80 flex items-center justify-between gap-2 text-[11px]">
@@ -1072,43 +1233,67 @@ export function TourSidebar({
                               const letter = String.fromCharCode(65 + idx);
                               const isHovered = hoveredOptionId === opt.id;
                               return (
-                                <button
+                                <div
                                   key={opt.id}
-                                  type="button"
-                                  data-testid={`candidate-option-${idx}`}
                                   onMouseEnter={() => onHoverOption(opt.id)}
                                   onMouseLeave={() => onHoverOption(null)}
-                                  onClick={() => onSelectCandidateOption(opt, msg.id)}
-                                  className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors ${
+                                  className={`w-full flex items-center gap-2 px-3 py-2 text-left transition-colors ${
                                     isHovered ? 'bg-teal-50/70' : 'hover:bg-slate-50'
                                   }`}
                                 >
-                                  <span
-                                    className={`w-6 h-6 rounded-full text-[11px] font-mono-nums font-bold flex items-center justify-center shrink-0 transition-colors ${
-                                      isHovered
-                                        ? 'bg-teal-700 text-white'
-                                        : 'bg-slate-900 text-white'
-                                    }`}
+                                  <button
+                                    type="button"
+                                    data-testid={`candidate-option-${idx}`}
+                                    onClick={() =>
+                                      onInspectCandidateOption
+                                        ? onInspectCandidateOption(opt)
+                                        : onSelectCandidateOption(opt, msg.id)
+                                    }
+                                    className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
                                   >
-                                    {letter}
-                                  </span>
-                                  <div className="min-w-0 flex-1">
-                                    <div className="text-xs font-semibold text-slate-900 truncate">
-                                      {opt.name}
+                                    <span
+                                      className={`w-6 h-6 rounded-full text-[11px] font-mono-nums font-bold flex items-center justify-center shrink-0 transition-colors ${
+                                        isHovered
+                                          ? 'bg-teal-700 text-white'
+                                          : 'bg-slate-900 text-white'
+                                      }`}
+                                    >
+                                      {letter}
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="text-xs font-semibold text-slate-900 truncate">
+                                        {opt.name}
+                                      </div>
+                                      <div className="text-[11px] font-mono-nums text-slate-500 truncate">
+                                        {typeof opt.legDistanceMeters === 'number'
+                                          ? `${formatDistance(opt.legDistanceMeters)} · ~${opt.walkingMinutesFromPrev ?? 1} min`
+                                          : opt.address || 'Nearby option'}
+                                        {typeof opt.rating === 'number'
+                                          ? ` · ★ ${opt.rating.toFixed(1)}`
+                                          : ''}
+                                      </div>
                                     </div>
-                                    <div className="text-[11px] font-mono-nums text-slate-500 truncate">
-                                      {typeof opt.legDistanceMeters === 'number'
-                                        ? `${formatDistance(opt.legDistanceMeters)} · ~${opt.walkingMinutesFromPrev ?? 1} min`
-                                        : opt.address || 'Nearby option'}
-                                      {typeof opt.rating === 'number'
-                                        ? ` · ★ ${opt.rating.toFixed(1)}`
-                                        : ''}
-                                    </div>
-                                  </div>
-                                  <span className="px-2 py-1 rounded-lg bg-teal-50 text-teal-800 text-[11px] font-semibold whitespace-nowrap shrink-0">
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Switch destination to only this place (clears others)"
+                                    aria-label={`Walk only to ${opt.name}`}
+                                    onClick={() => onSelectCandidateOption(opt, msg.id)}
+                                    className="px-2 py-1 rounded-lg bg-teal-50 hover:bg-teal-600 hover:text-white text-teal-800 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
+                                  >
                                     Go
-                                  </span>
-                                </button>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Add to main walking route and keep browsing others"
+                                    aria-label={`Add ${opt.name} to main route`}
+                                    onClick={() => onAddPlaceToMainRoute(opt)}
+                                    className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-teal-700 hover:text-white text-slate-700 text-[11px] font-semibold inline-flex items-center gap-0.5 whitespace-nowrap shrink-0 transition-colors"
+                                  >
+                                    <Plus className="w-3 h-3" aria-hidden="true" />
+                                    Route
+                                  </button>
+                                </div>
                               );
                             })}
                           </div>

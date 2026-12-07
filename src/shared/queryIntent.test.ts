@@ -6,6 +6,8 @@ import {
   normalizeResultMode,
   parseJourneyEndpoints,
   parseReplaceStopRequest,
+  parseRouteMutationIntent,
+  parseUiDirectives,
   resolveFinalResultMode,
 } from './queryIntent.ts';
 
@@ -135,5 +137,34 @@ describe('queryIntent single vs choose_one vs tour classification', () => {
         .isOpen,
       false
     );
+  });
+
+  it('parses unpredictable route keep/add/remove mutations and UI distraction controls', () => {
+    const active = ['Kali Mandir', 'Central Park', 'City Cafe'];
+
+    const addMut = parseRouteMutationIntent('add a pharmacy to my route', active);
+    assert.ok(addMut);
+    assert.equal(addMut.mutation, 'append_stops');
+    assert.equal(addMut.addQuery, 'pharmacy');
+
+    const keepMut = parseRouteMutationIntent('keep Kali Mandir and remove the rest', active);
+    assert.ok(keepMut);
+    assert.equal(keepMut.mutation, 'keep_and_update');
+    assert.deepEqual(keepMut.keepStopNames, ['Kali Mandir']);
+
+    const remMut = parseRouteMutationIntent('remove stop 2', active);
+    assert.ok(remMut);
+    assert.equal(remMut.mutation, 'remove_stops');
+    assert.deepEqual(remMut.removeStopNames, ['Central Park']);
+
+    const uiHide = parseUiDirectives('hide those noisy zones and give me a clean map');
+    assert.ok(uiHide);
+    assert.equal(uiHide.showZones, false);
+    assert.equal(uiHide.focusMode, true);
+    assert.equal(uiHide.clearOptions, true);
+
+    const uiNearby = parseUiDirectives('show nearby places');
+    assert.ok(uiNearby);
+    assert.equal(uiNearby.openTab, 'nearby');
   });
 });

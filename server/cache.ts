@@ -51,7 +51,12 @@ export class TtlCache<T> {
     });
   }
 
-  async coalesce(key: string, fetcher: () => Promise<T>, ttlMs = this.defaultTtlMs): Promise<T> {
+  async coalesce(
+    key: string,
+    fetcher: () => Promise<T>,
+    ttlMs = this.defaultTtlMs,
+    shouldCache?: (value: T) => boolean
+  ): Promise<T> {
     const cached = this.get(key);
     if (cached !== undefined) {
       return cached;
@@ -64,7 +69,9 @@ export class TtlCache<T> {
 
     const promise = fetcher()
       .then((result) => {
-        this.set(key, result, ttlMs);
+        if (!shouldCache || shouldCache(result)) {
+          this.set(key, result, ttlMs);
+        }
         return result;
       })
       .finally(() => {

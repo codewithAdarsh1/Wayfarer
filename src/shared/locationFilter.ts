@@ -169,7 +169,7 @@ export function isConsistentRelocation(
 ): boolean {
   if (!pending) return false;
   const dtMs = current.timestamp - pending.timestamp;
-  if (dtMs < 400 || dtMs > 25_000) return false;
+  if (dtMs < 200 || dtMs > 30_000) return false;
   const dist = haversineDistanceMeters(
     normalizeCoordinates(pending.latitude, pending.longitude),
     normalizeCoordinates(current.latitude, current.longitude)
@@ -296,12 +296,12 @@ export function filterAndStabilizeLocation(
   // never has to tap "My location" multiple times!
   const isWarmupReplacement =
     inWarmup &&
-    prev.fixCount <= 2 &&
+    prev.fixCount <= 4 &&
     prev.accuracyMeters > 45 &&
-    acc <= Math.min(450, prev.accuracyMeters * 1.15) &&
-    ts > prev.timestamp;
+    acc <= Math.max(600, prev.accuracyMeters * 1.15) &&
+    ts >= prev.timestamp;
 
-  if (isWarmupReplacement && distMeters > Math.max(150, acc * 1.15)) {
+  if (isWarmupReplacement && distMeters > Math.max(120, acc * 0.9)) {
     return {
       accepted: true,
       fix: {
