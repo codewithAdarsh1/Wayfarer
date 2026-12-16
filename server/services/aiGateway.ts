@@ -261,6 +261,24 @@ export function getGroqApiKey(): string {
   return sanitizeApiKey(process.env.GROQ_API_KEY);
 }
 
+export function buildCloudProviderOrder(
+  preferred: AiProviderId | undefined,
+  configured: { groq: boolean; gemini: boolean; openai: boolean }
+): Array<'groq' | 'gemini' | 'openai'> {
+  if (preferred === 'local') return [];
+  const defaultOrder: Array<'groq' | 'gemini' | 'openai'> = ['groq', 'gemini', 'openai'];
+  const ordered: Array<'groq' | 'gemini' | 'openai'> = [];
+  if (preferred && configured[preferred]) {
+    ordered.push(preferred);
+  }
+  for (const candidate of defaultOrder) {
+    if (configured[candidate] && !ordered.includes(candidate)) {
+      ordered.push(candidate);
+    }
+  }
+  return ordered;
+}
+
 export function getServiceCapabilities(): ServiceCapabilities {
   const hasGroq = Boolean(getGroqApiKey());
   const hasGemini = Boolean(sanitizeApiKey(process.env.GEMINI_API_KEY));
@@ -2853,84 +2871,58 @@ export async function handleGuideAnswer(
       providerUsed = 'local';
       plan = runLocalFallback();
     }
-  } else if (input.preferredProvider === 'local') {
-    providerUsed = 'local';
-    plan = runLocalFallback();
-  } else if (input.preferredProvider === 'openai' && openaiKey) {
-    try {
-      providerUsed = 'openai';
-      plan = await runOpenAI();
-    } catch {
-      providerUsed = 'local';
-      plan = runLocalFallback();
-    }
-  } else if (input.preferredProvider === 'gemini' && geminiKey) {
-    try {
-      providerUsed = 'gemini';
-      plan = await runGemini();
-    } catch {
-      if (groqKey) {
-        try {
-          providerUsed = 'groq';
-          plan = await runGroq();
-        } catch {
-          providerUsed = 'local';
-          plan = runLocalFallback();
-        }
-      } else {
-        providerUsed = 'local';
-        plan = runLocalFallback();
-      }
-    }
-  } else if (groqKey) {
-    try {
-      providerUsed = 'groq';
-      plan = await runGroq();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === 'GROQ_API_KEY_INVALID') {
-        providerNotice =
-          'The configured Groq server API key was rejected (Invalid API Key). Using Free Local mode for now.';
-      } else if (err instanceof GroqQuotaError) {
-        providerNotice =
-          'Groq free-tier rate limit reached briefly. Using Free Local mode for this request.';
-      } else {
-        providerNotice =
-          'Could not reach Groq right now. Using Free Local mode for this request.';
-      }
-      if (geminiKey) {
-        try {
-          providerUsed = 'gemini';
-          plan = await runGemini();
-          providerNotice = undefined;
-        } catch {
-          providerUsed = 'local';
-          plan = runLocalFallback();
-        }
-      } else {
-        providerUsed = 'local';
-        plan = runLocalFallback();
-      }
-    }
-  } else if (geminiKey) {
-    try {
-      providerUsed = 'gemini';
-      plan = await runGemini();
-    } catch {
-      providerUsed = 'local';
-      plan = runLocalFallback();
-    }
-  } else if (openaiKey) {
-    try {
-      providerUsed = 'openai';
-      plan = await runOpenAI();
-    } catch {
-      providerUsed = 'local';
-      plan = runLocalFallback();
-    }
   } else {
-    providerUsed = 'local';
-    plan = runLocalFallback();
+    const cloudQueue = buildCloudProviderOrder(input.preferredProvider, {
+      groq: Boolean(groqKey),
+      gemini: Boolean(geminiKey),
+      openai: Boolean(openaiKey),
+    });
+
+    let succeeded = false;
+    let lastNotice: string | undefined;
+    let fallbackPlan: RawGuideOutput | undefined;
+
+    for (const candidate of cloudQueue) {
+      try {
+        if (candidate === 'groq') {
+          fallbackPlan = await runGroq();
+          providerUsed = 'groq';
+        } else if (candidate === 'gemini') {
+          fallbackPlan = await runGemini();
+          providerUsed = 'gemini';
+        } else {
+          fallbackPlan = await runOpenAI();
+          providerUsed = 'openai';
+        }
+        succeeded = true;
+        providerNotice = undefined;
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (candidate === 'groq') {
+          if (msg === 'GROQ_API_KEY_INVALID') {
+            lastNotice =
+              'The configured Groq server API key was rejected (Invalid API Key). Using fallback mode for now.';
+          } else if (err instanceof GroqQuotaError) {
+            lastNotice =
+              'Groq free-tier rate limit reached briefly. Using fallback mode for this request.';
+          } else {
+            lastNotice =
+              'Could not reach Groq right now. Using fallback mode for this request.';
+          }
+        } else if (isQuotaErrorMessage(msg)) {
+          lastNotice = `${candidate === 'openai' ? 'OpenAI' : 'Gemini'} quota reached briefly. Using fallback mode for this request.`;
+        }
+      }
+    }
+
+    if (succeeded && fallbackPlan) {
+      plan = fallbackPlan;
+    } else {
+      providerUsed = 'local';
+      providerNotice = lastNotice;
+      plan = runLocalFallback();
+    }
   }
 
   const resolvedLanguage =
@@ -3508,149 +3500,177 @@ export async function transcribeAudio(params: {
   }
 
   const groqKey = getGroqApiKey();
-  if (
-    groqKey &&
-    params.provider !== 'openai' &&
-    params.provider !== 'gemini'
-  ) {
-    const buffer = Buffer.from(base64Data, 'base64');
-    const ext = mimeType.includes('mp4')
-      ? 'mp4'
-      : mimeType.includes('wav')
-        ? 'wav'
-        : mimeType.includes('ogg')
-          ? 'ogg'
-          : 'webm';
-    const form = new FormData();
-    form.append('file', new Blob([buffer], { type: mimeType }), `audio.${ext}`);
-    form.append('model', 'whisper-large-v3-turbo');
-
-    const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${groqKey}`,
-      },
-      body: form,
-      signal: AbortSignal.timeout(15000),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { text?: string };
-      return { text: data.text?.trim() || '', providerUsed: 'groq' };
-    }
-    if (res.status === 401 || res.status === 403) {
-      throw new Error('GROQ_API_KEY_INVALID');
-    }
-    if (res.status === 429) {
-      throw new GroqQuotaError('Groq voice transcription rate limit reached. Use the browser mic below.');
-    }
-    throw new Error(`Groq transcription failed (${res.status})`);
-  }
-
   const openaiKey = sanitizeApiKey(process.env.OPENAI_API_KEY);
-  if (params.provider === 'openai' && openaiKey) {
-    const buffer = Buffer.from(base64Data, 'base64');
-    const ext = mimeType.includes('mp4')
-      ? 'mp4'
-      : mimeType.includes('wav')
-        ? 'wav'
-        : mimeType.includes('ogg')
-          ? 'ogg'
-          : 'webm';
-    const form = new FormData();
-    form.append('file', new Blob([buffer], { type: mimeType }), `audio.${ext}`);
-    form.append('model', 'whisper-1');
+  const geminiKey = sanitizeApiKey(process.env.GEMINI_API_KEY);
 
-    const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${openaiKey}`,
-      },
-      body: form,
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      throw new Error(`OpenAI transcription failed (${res.status})`);
+  const voiceQueue = buildCloudProviderOrder(
+    params.provider === 'local' ? undefined : params.provider,
+    {
+      groq: Boolean(groqKey),
+      gemini: Boolean(geminiKey),
+      openai: Boolean(openaiKey),
     }
-    const data = (await res.json()) as { text?: string };
-    return { text: data.text?.trim() || '', providerUsed: 'openai' };
-  }
-
-  if (!sanitizeApiKey(process.env.GEMINI_API_KEY)) {
-    throw new Error('No cloud voice key configured. Use the free browser mic below or add a free Groq API key.');
-  }
-
-  const audioContents = {
-    parts: [
-      {
-        inlineData: {
-          mimeType,
-          data: base64Data,
-        },
-      },
-      { text: 'Transcribe the spoken words accurately without commentary. If silent or no speech is detected, return an empty string.' },
-    ],
-  };
-
-  // Prefer dedicated audio transcription model first, then high-quota flash-lite
-  // before falling back to gemini-4-hydrogen (which has a tight free-tier daily cap).
-  const transcribeChain: Array<{ version: 'v1beta' | 'v1'; model: string }> = [
-    { version: 'v1beta', model: 'gemini-3.5-transcribe' },
-    { version: 'v1', model: 'gemini-3.5-transcribe' },
-    { version: 'v1', model: 'gemini-3.1-flash-lite' },
-    { version: 'v1', model: 'gemini-4-hydrogen' },
-  ];
-  const readyChain = transcribeChain.filter(
-    ({ version, model }) => !isModelOnCooldown(`transcribe:${version}:${model}`)
   );
 
-  let response;
-  let lastErr: unknown;
-  let sawQuota = readyChain.length === 0;
-  let minRetrySeconds: number | undefined;
+  if (voiceQueue.length === 0) {
+    throw new Error('No cloud voice key configured. Use the free browser mic below or configure an AI key.');
+  }
 
-  for (const { version, model } of readyChain) {
-    const client = version === 'v1beta' ? getGeminiTtsClient() : getGeminiClient();
-    const cooldownKey = `transcribe:${version}:${model}`;
-    try {
-      response = await retryWithBackoff(() =>
-        client.models.generateContent({
-          model,
-          contents: audioContents,
-        })
-      );
-      break;
-    } catch (err) {
-      lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (isModelNotFoundMessage(msg) || isQuotaErrorMessage(msg)) {
-        recordModelFailureCooldown(cooldownKey, msg);
-        if (isQuotaErrorMessage(msg)) {
-          sawQuota = true;
-          const retrySecs = extractRetryDelaySeconds(msg);
-          if (retrySecs && (!minRetrySeconds || retrySecs < minRetrySeconds)) {
-            minRetrySeconds = retrySecs;
-          }
+  let lastVoiceErr: unknown;
+
+  for (const voiceProvider of voiceQueue) {
+    if (voiceProvider === 'groq' && groqKey) {
+      try {
+        const buffer = Buffer.from(base64Data, 'base64');
+        const ext = mimeType.includes('mp4')
+          ? 'mp4'
+          : mimeType.includes('wav')
+            ? 'wav'
+            : mimeType.includes('ogg')
+              ? 'ogg'
+              : 'webm';
+        const form = new FormData();
+        form.append('file', new Blob([buffer], { type: mimeType }), `audio.${ext}`);
+        form.append('model', 'whisper-large-v3-turbo');
+
+        const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${groqKey}`,
+          },
+          body: form,
+          signal: AbortSignal.timeout(15000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as { text?: string };
+          return { text: data.text?.trim() || '', providerUsed: 'groq' };
         }
+        if (res.status === 401 || res.status === 403) {
+          throw new Error('GROQ_API_KEY_INVALID');
+        }
+        if (res.status === 429) {
+          throw new GroqQuotaError('Groq voice transcription rate limit reached. Use the browser mic below.');
+        }
+        throw new Error(`Groq transcription failed (${res.status})`);
+      } catch (err) {
+        lastVoiceErr = err;
         continue;
       }
-      throw err;
+    }
+
+    if (voiceProvider === 'openai' && openaiKey) {
+      try {
+        const buffer = Buffer.from(base64Data, 'base64');
+        const ext = mimeType.includes('mp4')
+          ? 'mp4'
+          : mimeType.includes('wav')
+            ? 'wav'
+            : mimeType.includes('ogg')
+              ? 'ogg'
+              : 'webm';
+        const form = new FormData();
+        form.append('file', new Blob([buffer], { type: mimeType }), `audio.${ext}`);
+        form.append('model', 'whisper-1');
+
+        const res = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${openaiKey}`,
+          },
+          body: form,
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+          throw new Error(`OpenAI transcription failed (${res.status})`);
+        }
+        const data = (await res.json()) as { text?: string };
+        return { text: data.text?.trim() || '', providerUsed: 'openai' };
+      } catch (err) {
+        lastVoiceErr = err;
+        continue;
+      }
+    }
+
+    if (voiceProvider === 'gemini' && geminiKey) {
+      try {
+        const audioContents = {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: base64Data,
+              },
+            },
+            { text: 'Transcribe the spoken words accurately without commentary. If silent or no speech is detected, return an empty string.' },
+          ],
+        };
+
+        const transcribeChain: Array<{ version: 'v1beta' | 'v1'; model: string }> = [
+          { version: 'v1beta', model: 'gemini-3.5-transcribe' },
+          { version: 'v1', model: 'gemini-3.5-transcribe' },
+          { version: 'v1', model: 'gemini-3.1-flash-lite' },
+          { version: 'v1', model: 'gemini-4-hydrogen' },
+        ];
+        const readyChain = transcribeChain.filter(
+          ({ version, model }) => !isModelOnCooldown(`transcribe:${version}:${model}`)
+        );
+
+        let response;
+        let lastErr: unknown;
+        let sawQuota = readyChain.length === 0;
+        let minRetrySeconds: number | undefined;
+
+        for (const { version, model } of readyChain) {
+          const client = version === 'v1beta' ? getGeminiTtsClient() : getGeminiClient();
+          const cooldownKey = `transcribe:${version}:${model}`;
+          try {
+            response = await retryWithBackoff(() =>
+              client.models.generateContent({
+                model,
+                contents: audioContents,
+              })
+            );
+            break;
+          } catch (err) {
+            lastErr = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (isModelNotFoundMessage(msg) || isQuotaErrorMessage(msg)) {
+              recordModelFailureCooldown(cooldownKey, msg);
+              if (isQuotaErrorMessage(msg)) {
+                sawQuota = true;
+                const retrySecs = extractRetryDelaySeconds(msg);
+                if (retrySecs && (!minRetrySeconds || retrySecs < minRetrySeconds)) {
+                  minRetrySeconds = retrySecs;
+                }
+              }
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        if (!response) {
+          if (sawQuota) {
+            throw new GeminiQuotaError(
+              'Gemini free-tier voice quota reached. Use browser mic below, type in Chat, or select a billing-enabled API key in Settings > Secrets.',
+              minRetrySeconds
+            );
+          }
+          throw lastErr instanceof Error ? lastErr : new Error('Audio transcription failed.');
+        }
+
+        return {
+          text: (response.text || '').trim(),
+          providerUsed: 'gemini',
+        };
+      } catch (err) {
+        lastVoiceErr = err;
+        continue;
+      }
     }
   }
 
-  if (!response) {
-    if (sawQuota) {
-      throw new GeminiQuotaError(
-        'Gemini free-tier voice quota reached. Use browser mic below, type in Chat, or select a billing-enabled API key in Settings > Secrets.',
-        minRetrySeconds
-      );
-    }
-    throw lastErr instanceof Error ? lastErr : new Error('Audio transcription failed.');
-  }
-
-  return {
-    text: (response.text || '').trim(),
-    providerUsed: 'gemini',
-  };
+  throw lastVoiceErr instanceof Error ? lastVoiceErr : new Error('Audio transcription failed.');
 }
 
 const VOICE_STYLE_PROFILES: Record<string, string> = {

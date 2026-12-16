@@ -507,6 +507,7 @@ export function TourMapWorkspace({
   const [mobileSheetSnap, setMobileSheetSnap] = useState<MobileSheetSnap>('peek');
   const mobileSheetSnapRef = useRef<MobileSheetSnap>('peek');
   const [preferredAiProvider, setPreferredAiProvider] = useState<AiProviderId>('gemini');
+  const userSelectedAiProviderRef = useRef(false);
   const [isDesktopSidebarCollapsed, setIsDesktopSidebarCollapsed] = useState(false);
 
   const [nearbyPlaces, setNearbyPlaces] = useState<LandmarkStop[]>([]);
@@ -576,6 +577,15 @@ export function TourMapWorkspace({
   const ttsProvider: 'gemini' | 'elevenlabs' = capabilities?.elevenlabs
     ? 'elevenlabs'
     : 'gemini';
+
+  // Automatically align Guide Engine UI with whatever API key is configured in .env
+  useEffect(() => {
+    if (!capabilities || userSelectedAiProviderRef.current) return;
+    const bestAvailable = capabilities.aiProviders[0] ?? 'local';
+    if (bestAvailable !== preferredAiProvider) {
+      setPreferredAiProvider(bestAvailable);
+    }
+  }, [capabilities, preferredAiProvider]);
 
   // Persist preferences, saved tours, and reports
   useEffect(() => {
@@ -3887,7 +3897,10 @@ export function TourMapWorkspace({
                 setSelectedAlternativeId(null);
               }
             }}
-            onChangeAiProvider={setPreferredAiProvider}
+            onChangeAiProvider={(provider) => {
+              userSelectedAiProviderRef.current = true;
+              setPreferredAiProvider(provider);
+            }}
             onApplyAndPlanWithPreferences={handleApplyAndPlanWithPreferences}
             onPreviewVoice={handlePreviewVoice}
             onSaveCurrentTour={handleSaveCurrentTour}

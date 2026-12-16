@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildCloudProviderOrder,
   extractRetryDelaySeconds,
   formatGeminiHttpError,
   GeminiQuotaError,
@@ -94,4 +95,27 @@ test('decodeEncodedPolyline decodes Google Routes encoded coordinates cleanly', 
   assert.ok(Math.abs(pts[0].lat - 38.5) < 1e-4);
   assert.ok(Math.abs(pts[0].lng - -120.2) < 1e-4);
   assert.ok(Math.abs(pts[2].lat - 43.252) < 1e-4);
+});
+
+test('buildCloudProviderOrder auto-selects whichever ENV keys exist and cascades cleanly', () => {
+  // Only OPENAI_API_KEY configured in .env -> automatically picks openai even if client defaulted to gemini
+  assert.deepEqual(
+    buildCloudProviderOrder('gemini', { groq: false, gemini: false, openai: true }),
+    ['openai']
+  );
+  // Both Gemini & OpenAI configured -> tries preferred first, cascades to the other before local
+  assert.deepEqual(
+    buildCloudProviderOrder('gemini', { groq: false, gemini: true, openai: true }),
+    ['gemini', 'openai']
+  );
+  // All configured -> prioritizes explicit preference, then remaining cloud providers
+  assert.deepEqual(
+    buildCloudProviderOrder('openai', { groq: true, gemini: true, openai: true }),
+    ['openai', 'groq', 'gemini']
+  );
+  // User explicitly chose Free Local -> returns empty cloud queue
+  assert.deepEqual(
+    buildCloudProviderOrder('local', { groq: true, gemini: true, openai: true }),
+    []
+  );
 });
